@@ -1,0 +1,83 @@
+name: Track upstream and build Kedaya-patched release
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag (leave empty for latest stable vX.Y.Z)'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream tags
+        run: |
+          git remote add upstream https://github.com/Han-1413141/dsh-cost-meter.git 2>/dev/null || true
+          git fetch upstream --tags --force
+
+      - name: Resolve upstream tag
+        id: tag
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+          fi
+          test -n "$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved upstream tag: $TAG"
+
+      - name: Build patched plugin tree
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.tag.outputs.tag }}"
+          rm -rf /tmp/dist && mkdir -p /tmp/dist
+          git archive "$TAG" | tar -x -C /tmp/dist
+          cp -r patches scripts /tmp/dist/
+          node /tmp/dist/scripts/apply-kedaya-patch.mjs /tmp/dist
+          node --check /tmp/dist/lib/index.js
+          node --check /tmp/dist/lib/kedaya-pricing.js
+          rm -rf /tmp/dist/patches /tmp/dist/scripts
+          cd /tmp/dist
+          git init -q -b dist
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "chore: upstream $TAG + Kedaya pricing channel"
+
+      - name: Push dist branch and version tag
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.tag.outputs.tag }}"
+          cd /tmp/dist
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          TREE=$(git rev-parse 'HEAD^{tree}')
+          if git fetch -q --depth=1 origin dist 2>/dev/null; then
+            OLD=$(git rev-parse 'FETCH_HEAD^{tree}' 2>/dev/null || true)
+            if [ "$OLD" = "$TREE" ]; then
+              echo "dist tree unchanged; skip push and tag"
+              exit 0
+            fi
+          fi
+          git push -q -f origin HEAD:refs/heads/dist
+          N=$(git ls-remote --tags origin "refs/tags/${TAG}-kedaya.*" | wc -l)
+          NEWTAG="${TAG}-kedaya.$((N + 1))"
+          git tag "$NEWTAG"
+          git push -q origin "refs/tags/$NEWTAG"
+          echo "Pushed dist branch and tag $NEWTAG"
