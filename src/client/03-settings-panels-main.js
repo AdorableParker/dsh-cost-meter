@@ -1,0 +1,1878 @@
+// dsh-cost-meter 客户端源码片段 3/3:非独立模块,按文件名排序由 scripts/build.mjs 拼接构建(见片段 01 头注释)。
+    // ── 设置页「费用」 ──────────────────────────────────────────────────────
+
+    function Card(props) {
+      return el('div', { className: 'cm-card' },
+        el('p', { className: 'cm-card-title' }, props.title),
+        el('div', { className: 'cm-card-value cm-num' }, props.value),
+        el('p', { className: 'cm-card-sub' }, props.sub))
+    }
+
+    const loadedPages = new WeakMap()
+    function loadWithDeadline(load, message) {
+      let timer
+      return Promise.race([Promise.resolve().then(load), new Promise((_, reject) => { timer = setTimeout(() => reject(Error(message)), 15000) })]).finally(() => clearTimeout(timer))
+    }
+    const warmPage = (load, props) => load?.().then(page => { loadedPages.set(load, page); return page.prefetch?.(props) }).catch(() => {})
+    function BillingAccuracyNote({ state }) {
+      const meter = state?.billionContext
+      if (!meter || !(meter.unresolved > 0 || ['needs_update', 'changed', 'bridge_missing'].includes(meter.compatibility))) return null
+      return el('p', { className: 'cm-note', 'data-billing-accuracy': 'billion-context' }, resolveLocale(state.config) === 'en'
+        ? 'Some billion-context usage records are incomplete; cost totals may differ from the provider bill.'
+        : 'billion-context 部分用量记录不完整，费用统计可能存在偏差。')
+    }
+    function BillingStatistics(props) {
+      const load = props.load ?? props.api.loadStatistics
+      const [Page, setPage] = useState(() => loadedPages.get(load) ?? null), [error, setError] = useState(''), [retry, setRetry] = useState(0)
+      useEffect(() => {
+        let active = true
+        setError('')
+        if (typeof load !== 'function') return
+        let pending
+        try { pending = load() } catch (error) { pending = Promise.reject(error) }
+        pending.then(page => { loadedPages.set(load, page); if (active) setPage(() => page) }, e => { if (active) setError(String(e.message ?? e)) })
+        return () => { active = false }
+      }, [props.api, props.load, retry])
+      if (Page) return el(Page, { ...props, formatMoneyUsd, formatTokens, resolveLocale })
+      // Keep the original sidebar usable while this optional presentation loads or fails.
+      if (props.fallback) return el(Fragment, null, props.fallback, error ? el('button', { type: 'button', className: 'cm-btn small', title: error, onClick: () => setRetry(n => n + 1) }, resolveLocale(props.state?.config) === 'en' ? 'Retry icon layout' : '重试图标布局') : null)
+      if (props.quiet) return null
+      return el('div', { className: error ? '' : 'cm-loading', role: error ? 'alert' : 'status', 'aria-label': resolveLocale(props.state?.config) === 'en' ? 'Loading' : '正在读取' }, error || el(Fragment, null, el('i'), el('i'), el('i')), error ? el('button', { className: 'cm-btn', onClick: () => setRetry(n => n + 1) }, '↻') : null)
+    }
+
+    /**
+     * 费用明细弹窗的定位与尺寸。
+     *
+     * 样式写在 01 片段的 .cm-stat-dialog 规则里,**不用内联样式**。两个理由:
+     *
+     * 1. 内联样式会盖掉皮肤对 [role=dialog] 的定位规则。v1.8.6 补 role="dialog" 的
+     *    本意就是让皮肤能接管这个弹窗的样式(issue #219),内联 inset/margin 会让
+     *    皮肤把弹窗钉到底部一类的规则失效。
+     * 2. 顶部避让量要走回退链,并注册成 <length>(@property --cm-dialog-top):
+     *    宿主变量「存在但为空值/非法值」时,var() 不会走 fallback,calc()/inset 会在
+     *    计算值阶段整条失效(IACVT)——弹窗失去高度上限、被内容撑到视口外且无法滚动,
+     *    比修复前更差。注册后非法值整体退回 initial-value 0px,仍是一份可用的兜底。
+     *
+     * 回退链的取值来源(顺序不能换:全屏时 chrome-top 为 0,后一级仍是 48px,
+     * 排前面会让全屏白留空隙),两级都是 DSH ≥0.2.0 的现行机制:
+     *   --dsh-frame-chrome-top      Windows 标题栏高,全屏由宿主置 0;darwin 未定义
+     *   --dsh-frame-top-clearance   darwin 红绿灯区 48px
+     *   0px                         纯 Web / 未标记环境:与修复前一致
+     */
+    const STAT_DIALOG_CLASS = 'cm-stat-dialog'
+
+    // 费用明细弹窗:标题栏入口与输入区下方入口共用。
+    function CostDetailsDialog(props) {
+      const dialog = React.useRef(null)
+      const outsidePress = React.useRef(false)
+      useEffect(() => { if (props.open) dialog.current?.showModal() }, [props.open])
+      if (!props.open) return null
+      const en = resolveLocale(props.state?.config) === 'en'
+      const label = costDetailsLabel(en)
+      const close = props.onClose
+      const outside = event => {
+        if (event.target !== event.currentTarget) return false
+        const box = event.currentTarget.getBoundingClientRect()
+        return event.clientX < box.left || event.clientX >= box.right || event.clientY < box.top || event.clientY >= box.bottom
+      }
+      return el('dialog', { ref: dialog, role: 'dialog', className: STAT_DIALOG_CLASS, 'aria-label': label, onCancel: close,
+        onPointerDown: event => { outsidePress.current = outside(event) },
+        onClick: event => { if (outsidePress.current && outside(event)) close(); outsidePress.current = false },
+      },
+        el('header', { className: 'cm-stat-dialog-head' }, el('strong', null, label), el('button', { type: 'button', className: 'cm-btn', autoFocus: true, 'aria-label': en ? 'Close' : '关闭', onClick: close }, '×')),
+        el('div', { className: 'cm-stat-dialog-body' }, props.state ? el(BillingStatistics, { key: props.sessionId, state: props.state, api: props.api, sessionId: props.sessionId }) : el('p', { role: props.error ? 'alert' : 'status' }, props.error || (en ? 'Loading…' : '加载中…'), el('button', { type: 'button', className: 'cm-btn', onClick: () => props.api.reload() }, en ? 'Retry' : '重试'))))
+    }
+
+    function SessionStatisticsButton(props) {
+      const snapshot = props.useCost?.(s => s), state = snapshot?.state
+      const [openedId, setOpenedId] = useState(null)
+      const hidden = state?.config?.hideSessionCostHeader === true
+      const open = !hidden && !!props.sessionId && openedId === props.sessionId
+      useEffect(() => { setOpenedId(null) }, [props.sessionId, hidden])
+      // Prefetch only on hover/focus. A mounted fee button must not replay logs.
+      if (!props.sessionId || hidden) return null
+      const en = resolveLocale(state?.config) === 'en'
+      const label = costDetailsLabel(en)
+      const hover = () => warmPage(props.api.loadStatistics, { state, sessionId: props.sessionId })
+      return el(Fragment, null,
+        el('button', { type: 'button', className: 'cm-btn cm-stat-entry cm-stat-header', title: label, 'aria-label': label, 'aria-haspopup': 'dialog', 'data-cm-display': 'session-header', onMouseEnter: hover, onFocus: hover, onClick: () => setOpenedId(props.sessionId) }, en ? 'Cost details' : '费用明细'),
+        el(CostDetailsDialog, { open, onClose: () => setOpenedId(null), sessionId: props.sessionId, state, error: snapshot?.error, api: props.api }))
+    }
+
+    /** 折叠面板标题行:三角箭头 + 标题,aria-expanded 随 open 翻转(配合 .cm-collapse-h / .cm-caret 样式)。 */
+    const collapseHeader = (open, onClick, title) => el('button', { type: 'button', className: 'cm-collapse-h', 'aria-expanded': String(open), onClick }, el('span', { className: 'cm-caret' + (open ? ' open' : '') }), el('h3', { className: 'cm-h' }, title))
+
+    // 历史记录折叠面板(issue #22):三角展开/收起,内部为按天表格(日期行再展开会话明细)。
+    function HistoryPanel(props) {
+      const { state, api } = props
+      const t = makeT(resolveLocale(state.config))
+      const [open, setOpen] = useState(false)
+      return el('div', { className: 'cm-budget' },
+        el('div', { className: 'cm-budget-head' },
+          collapseHeader(open, () => setOpen(!open), t('history'))),
+        open ? el('div', { className: 'cm-collapse-body' }, el(HistoryTable, { state, api })) : null)
+    }
+
+    function HistoryTable(props) {
+      const { state, api } = props
+      const t = makeT(resolveLocale(state.config))
+      // 点击日期行展开当日会话明细(issue #22):按需经 getDaySessions 拉取并缓存。
+      const [openDate, setOpenDate] = useState(null)
+      const [cache, setCache] = useState({})
+      // 正在加载会话明细的日期集合:允许多个日期并行加载,互不阻塞(单槽 busyDate 会
+      // 让后点的日期直接跳过拉取,误显示「暂无会话记录」)。
+      const [busyDates, setBusyDates] = useState(() => new Set())
+      const rows = state.history ?? []
+      if (rows.length === 0) return el('p', { className: 'cm-empty' }, t('noHistory'))
+      const toggle = date => {
+        if (openDate === date) { setOpenDate(null); return }
+        setOpenDate(date)
+        if (cache[date] !== undefined || busyDates.has(date)) return
+        setBusyDates(prev => {
+          const next = new Set(prev)
+          next.add(date)
+          return next
+        })
+        api.getDaySessions(date)
+          .then(day => setCache(c => ({ ...c, [date]: Array.isArray(day?.sessions) ? day.sessions : [] })))
+          .catch(() => setCache(c => ({ ...c, [date]: 'error' })))
+          .finally(() => setBusyDates(prev => {
+            const next = new Set(prev)
+            next.delete(date)
+            return next
+          }))
+      }
+      const sessionRows = sessions => sessions.map(session => el('tr', { key: session.id },
+        sessionCell(session, state.config?.showSessionId === true, t),
+        el('td', { className: 'num' }, String(session.calls)),
+        el('td', { className: 'num' }, formatTokens(session.input)),
+        el('td', { className: 'num' }, formatTokens(session.cacheRead + session.cacheWrite)),
+        el('td', { className: 'num' }, formatTokens(session.output)),
+        el('td', { className: 'num' }, formatMoneyUsd(displayCostOf(session, state.config), state.config))))
+      return el('div', { className: 'cm-scroll' },
+        el('p', { className: 'cm-hint', style: { padding: '6px 10px 0' } }, t('historyExpandHint')),
+        el('table', { className: 'cm-table' },
+          el('thead', null, el('tr', null,
+            el('th', null, t('colDate')), el('th', { className: 'num' }, t('colCalls')),
+            el('th', { className: 'num' }, t('colInTok')), el('th', { className: 'num' }, t('colCacheTok')), el('th', { className: 'num' }, t('colOutTok')),
+            el('th', { className: 'num' }, t('colCost')))),
+          el('tbody', null, rows.flatMap(day => {
+            const base = el('tr', { key: day.date, className: 'cm-row-click', onClick: () => toggle(day.date) },
+              el('td', null, (openDate === day.date ? '▾ ' : '▸ ') + day.date),
+              el('td', { className: 'num' }, String(day.calls)),
+              el('td', { className: 'num' }, formatTokens(day.input)),
+              el('td', { className: 'num' }, formatTokens(day.cacheRead + day.cacheWrite)),
+              el('td', { className: 'num' }, formatTokens(day.output)),
+              el('td', { className: 'num' }, formatMoneyUsd(displayCostOf(day, state.config), state.config)))
+            if (openDate !== day.date) return [base]
+            const cached = cache[day.date]
+            const detail = busyDates.has(day.date) && cached === undefined
+              ? el('p', { className: 'cm-empty' }, t('historySessionsLoading'))
+              : cached === 'error'
+                ? el('p', { className: 'cm-empty' }, t('historySessionsError'))
+                : !Array.isArray(cached) || cached.length === 0
+                  ? el('p', { className: 'cm-empty' }, t('historyNoSessions'))
+                  : el('table', { className: 'cm-table' },
+                    el('thead', null, el('tr', null,
+                      el('th', null, t('colSession')), el('th', { className: 'num' }, t('colCalls')),
+                      el('th', { className: 'num' }, t('colInTok')), el('th', { className: 'num' }, t('colCacheTok')), el('th', { className: 'num' }, t('colOutTok')),
+                      el('th', { className: 'num' }, t('colCost')))),
+                    el('tbody', null, sessionRows(cached)))
+            return [base, el('tr', { key: day.date + '-sessions' }, el('td', { colSpan: 6 }, detail))]
+          }))))
+    }
+
+    // 按会话统计(issue #22 不分日期视角):全部历史会话排行,默认收起、展开时按需拉取;排序可切换。
+    function SessionRankPanel(props) {
+      const { state, api } = props
+      const t = makeT(resolveLocale(state.config))
+      const [open, setOpen] = useState(false)
+      const [limit, setLimit] = useState(100)
+      // 排序模式:cost-desc / cost-asc / time-desc / time-asc / recent(实时顺序)。
+      const [sortMode, setSortMode] = useState('cost-desc')
+      const [rows, setRows] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [err, setErr] = useState(false)
+      // 请求序号:并发/连续切换排序或条数时,只有最新一次请求允许写入结果,
+      // 防止先发后至的旧响应覆盖新数据(乱序响应竞态)。
+      const seqRef = React.useRef(0)
+      const load = (n, mode) => {
+        const [sort, dir] = mode === 'recent' ? ['recent', 'desc'] : mode.split('-')
+        const seq = ++seqRef.current
+        setBusy(true)
+        setErr(false)
+        api.getTopSessions(n, sort, dir)
+          .then(res => {
+            if (seq !== seqRef.current) return
+            setRows(Array.isArray(res?.sessions) ? res.sessions : [])
+          })
+          .catch(() => {
+            if (seq !== seqRef.current) return
+            setErr(true)
+          })
+          .finally(() => {
+            if (seq !== seqRef.current) return
+            setBusy(false)
+          })
+      }
+      const toggle = () => {
+        setOpen(o => {
+          const next = !o
+          if (next && rows === null && !busy) load(limit, sortMode)
+          return next
+        })
+      }
+      const changeLimit = n => {
+        setLimit(n)
+        if (open || rows !== null) load(n, sortMode)
+      }
+      const changeSort = mode => {
+        setSortMode(mode)
+        if (open || rows !== null) load(limit, mode)
+      }
+      return el('div', { className: 'cm-budget' },
+        el('div', { className: 'cm-budget-head' },
+          collapseHeader(open, toggle, t('sessionRankTitle'))),
+        open ? el('div', { className: 'cm-collapse-body' },
+          el('p', { className: 'cm-hint' }, t('sessionRankHint')),
+          el('div', { style: { display: 'flex', gap: '12px', flexWrap: 'wrap', margin: '6px 0' } },
+            el('div', { className: 'cm-field' },
+              el('label', null, t('sessionRankSort')),
+              el('select', { className: 'cm-input', value: sortMode, onChange: event => changeSort(event.target.value) },
+                el('option', { value: 'cost-desc' }, t('sessionSortCostDesc')),
+                el('option', { value: 'cost-asc' }, t('sessionSortCostAsc')),
+                el('option', { value: 'time-desc' }, t('sessionSortTimeDesc')),
+                el('option', { value: 'time-asc' }, t('sessionSortTimeAsc')),
+                el('option', { value: 'recent' }, t('sessionSortRecent')))),
+            el('div', { className: 'cm-field' },
+              el('label', null, t('sessionRankLimit')),
+              el('select', { className: 'cm-input', value: String(limit), onChange: event => changeLimit(Number(event.target.value)) },
+                el('option', { value: '50' }, '50'),
+                el('option', { value: '100' }, '100'),
+                el('option', { value: '200' }, '200')))),
+          busy ? el('p', { className: 'cm-empty' }, t('sessionRankLoading'))
+            : err ? el('p', { className: 'cm-empty' }, t('sessionRankError'))
+              : rows === null || rows.length === 0 ? el('p', { className: 'cm-empty' }, t('sessionRankEmpty'))
+                : el('div', { className: 'cm-scroll' },
+                  el('table', { className: 'cm-table' },
+                    el('thead', null, el('tr', null,
+                      el('th', null, t('colDate')), el('th', null, t('colSession')), el('th', { className: 'num' }, t('colCalls')),
+                      el('th', { className: 'num' }, t('colInTok')), el('th', { className: 'num' }, t('colCacheTok')), el('th', { className: 'num' }, t('colOutTok')),
+                      el('th', { className: 'num' }, t('colCost')))),
+                    el('tbody', null, rows.map(session => el('tr', { key: session.date + ':' + session.id },
+                      el('td', null, session.date),
+                      sessionCell(session, state.config?.showSessionId === true, t),
+                      el('td', { className: 'num' }, String(session.calls)),
+                      el('td', { className: 'num' }, formatTokens(session.input)),
+                      el('td', { className: 'num' }, formatTokens((session.cacheRead ?? 0) + (session.cacheWrite ?? 0))),
+                      el('td', { className: 'num' }, formatTokens(session.output)),
+                      el('td', { className: 'num' }, formatMoneyUsd(displayCostOf(session, state.config), state.config))))))))
+          : null)
+    }
+
+    function TodaySessions(props) {
+      const { state } = props
+      const t = makeT(resolveLocale(state.config))
+      const sessions = state.today.sessions ?? []
+      if (sessions.length === 0) return el('p', { className: 'cm-empty' }, t('noSessionsToday'))
+      const showId = state.config?.showSessionId === true
+      return el('div', { className: 'cm-scroll' },
+        el('table', { className: 'cm-table' },
+          el('thead', null, el('tr', null,
+            el('th', null, t('colSession')), el('th', { className: 'num' }, t('colCalls')),
+            el('th', { className: 'num' }, t('colInTok')), el('th', { className: 'num' }, t('colCacheTok')), el('th', { className: 'num' }, t('colOutTok')),
+            el('th', { className: 'num' }, t('colCost')))),
+          el('tbody', null, sessions.map(session => el('tr', { key: session.id },
+            sessionCell(session, showId, t),
+            el('td', { className: 'num' }, String(session.calls)),
+            el('td', { className: 'num' }, formatTokens(session.input)),
+            el('td', { className: 'num' }, formatTokens(session.cacheRead + session.cacheWrite)),
+            el('td', { className: 'num' }, formatTokens(session.output)),
+            el('td', { className: 'num' }, formatMoneyUsd(displayCostOf(session, state.config), state.config)))))))
+    }
+
+    /** 会话单元格:标题为主行(未命名回落短 id),showId 时附显等宽短 id;悬停看完整标题与 id。 */
+    function sessionCell(session, showId, t) {
+      const rawTitle = typeof session.title === 'string' ? session.title.trim() : ''
+      const shortId = String(session.id).slice(0, 14) + '…'
+      const main = rawTitle.length > 0 ? rawTitle : shortId
+      const tooltip = rawTitle.length > 0 ? rawTitle + ' · ' + session.id : session.id
+      return el('td', { title: tooltip },
+        el('div', { className: 'cm-sess-title' + (rawTitle.length === 0 ? ' cm-sess-id' : '') }, main),
+        showId && rawTitle.length > 0 ? el('div', { className: 'cm-sess-id' }, shortId) : null)
+    }
+
+    // ── 预算面板(设置页顶部) ──────────────────────────────────────────────
+
+    function BudgetPanel(props) {
+      const { state, draft, setDraft, t } = props
+      const config = state.config
+      const budget = draft?.budget ?? config.budget
+      const rate = Number(config.exchangeRate)
+      // 已用金额优先用宿主按周期聚合的 budgetUsed(支持自定义区间);缺失时回退客户端计算。
+      const periodCost = state.budgetUsed ?? (
+        budget.period === 'day' ? displayCostOf(state.today, config)
+          : budget.period === 'all' ? displayCostOf(state.total, config)
+            : displayCostOf(state.month, config))
+      const used = periodCost * (Number.isFinite(rate) && rate > 0 ? rate : 1)
+      const amount = Math.max(0, Number(budget.amount) || 0)
+      const pct = budget.enabled && amount > 0 ? Math.min(999, used / amount * 100) : null
+      const level = pct === null ? 'ok' : pct >= 100 ? 'over' : pct >= 80 ? 'warn' : 'ok'
+      const setBudget = (field, value) => {
+        if (draft === null) return
+        setDraft({ ...draft, budget: { ...(draft.budget ?? config.budget), [field]: value } })
+      }
+      const rangeText = budget.period === 'custom'
+        ? budget.customStart + ' → ' + (budget.customEnd ?? t('periodDay'))
+        : null
+      const statusLine = budget.enabled && pct !== null
+        ? t('budgetStatus', {
+          period: t(PERIOD_KEYS[budget.period] ?? 'periodMonth'),
+          amount: formatMoneyValue(amount, config),
+          used: formatMoneyValue(used, config),
+          pct: pct.toFixed(1),
+        })
+          + (level === 'over' ? t('overLimit') : level === 'warn' ? t('nearLimit') : '')
+        : null
+      return el('div', { className: 'cm-budget' },
+        el('div', { className: 'cm-budget-head' },
+          el('h3', { className: 'cm-h' }, t('budget')),
+          el('label', { className: 'cm-check' },
+            el('input', {
+              type: 'checkbox',
+              checked: budget.enabled === true,
+              onChange: event => setBudget('enabled', event.target.checked),
+            }),
+            el('span', null, t('enableBudget')))),
+        budget.enabled
+          ? el(Fragment, null,
+            el('div', { className: 'cm-budget-bar' },
+              el('div', {
+                className: 'cm-budget-fill ' + (level === 'ok' ? '' : level),
+                style: { width: (pct === null ? 0 : Math.min(100, pct)) + '%' },
+              })),
+            el('div', { className: 'cm-budget-line' + (level === 'over' ? ' over' : '') + ' cm-num' }, statusLine),
+            el('div', { className: 'cm-budget-controls' },
+              el('div', { className: 'cm-field' },
+                el('label', null, t('budgetAmountLabel')),
+                numInput({ value: budget.amount }, v => setBudget('amount', v))),
+              el('div', { className: 'cm-field' },
+                el('label', null, t('budgetPeriodLabel')),
+                el('select', {
+                  className: 'cm-input',
+                  value: budget.period,
+                  onChange: event => setBudget('period', event.target.value),
+                },
+                  el('option', { value: 'day' }, t('periodDay')),
+                  el('option', { value: 'month' }, t('periodMonth')),
+                  el('option', { value: 'all' }, t('periodAll')),
+                  el('option', { value: 'custom' }, t('periodCustomRange')))),
+              budget.period === 'custom'
+                ? el(Fragment, null,
+                  el('div', { className: 'cm-field' },
+                    el('label', null, t('startDate')),
+                    el('input', {
+                      className: 'cm-input', type: 'date',
+                      value: budget.customStart ?? '',
+                      onChange: event => setBudget('customStart', event.target.value === '' ? null : event.target.value),
+                    })),
+                  el('div', { className: 'cm-field' },
+                    el('label', null, t('endDate')),
+                    el('input', {
+                      className: 'cm-input', type: 'date',
+                      value: budget.customEnd ?? '',
+                      onChange: event => setBudget('customEnd', event.target.value === '' ? null : event.target.value),
+                    })))
+                : null),
+            rangeText !== null
+              ? el('p', { className: 'cm-hint' }, t('rangeText', { range: rangeText }))
+              : null)
+          : el('p', { className: 'cm-note' }, t('budgetDisabledNote')))
+    }
+
+    // ── 峰谷面板(独立于预算:启用开关、提示开关、样式切换、时段条预览与窗口状态) ──
+
+    function PeakPanel(props) {
+      return el(BillingStatistics, { ...props, load: props.api.loadPricing, mode: 'peak-settings', peakHelpers: { peakPhaseAt, resolveLocale, peakNoticeEl } })
+    }
+
+    function numInput(props, onChange) {
+      const value = props.value
+      return el('input', {
+        className: 'cm-input narrow',
+        type: 'number', step: 'any', min: '0',
+        placeholder: props.placeholder, title: props.title, 'aria-label': props.label,
+        value: typeof value === 'number' ? String(value) : '',
+        onChange: event => {
+          const text = event.target.value
+          // 清空语义分三档(emptyMode):
+          //  'clear'  → 回调 null,由调用方删除该字段/档位(价格 offPeak/peak 行);
+          //  'ignore' → 不提交,保留原值(必填结构如基础价、汇率——写 0 会静默
+          //             改变计费或被服务端拒绝);
+          //  默认     → 提交 0(预算等 0 为合法值的场景)。
+          if (text === '') {
+            if (props.emptyMode === 'clear') { onChange(null); return }
+            if (props.emptyMode === 'ignore') return
+            onChange(0); return
+          }
+          const parsed = Number(text)
+          // 负数直接忽略,避免把负值写进价格/预算配置(min 属性挡不住手动输入)。
+          if (Number.isFinite(parsed) && parsed >= 0) onChange(parsed)
+        },
+      })
+    }
+
+    /** provider 展示名归一:历史请求携带的 'zen' 是错误叫法,统一展示为 'go'。 */
+    const prettyProvider = provider => (provider === 'zen' ? 'go' : provider)
+    // Labels only: retain the original model ID in ledger keys, pricing and requests.
+    const prettyProviderKey = key => key.replace(/^zen:/i, 'go:').replace(/^(deepseek(?:-official|-account)?):deepseek-(?:v4(?:\.1)?-)?flash(?:-vision-exp)?$/i, '$1:DeepSeek V4.1 Flash')
+
+    /** 按模型统计面板:今日/近90天两个口径,费用排行、Token 消耗(堆叠)、缓存命中率、性价比。
+     *  纯前端聚合:state.today.byProviderModel 与 state.history[].byProviderModel(宿主已逐次计费)。
+     *  口径:命中率 = 缓存读/(缓存读+非缓存输入);综合单价 = 费用/总token×1M;性价比 = 总token/费用。 */
+    function modelStatsRows(state, config, t, source) {
+      const fields = ['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning', 'cost', 'calls']
+      const num = value => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : 0
+      const addRow = (out, key, b) => {
+        if (!b || typeof b !== 'object') return
+        const row = out[key] ?? (out[key] = Object.fromEntries([...fields, 'apiCost'].map(k => [k, 0])))
+        for (const k of fields) row[k] += num(b[k])
+        for (const k of frozenMoneyFields) if (Number.isFinite(b[k])) row[k] = (row[k] ?? 0) + b[k]
+        const sep = key.indexOf(':')
+        row.apiCost += num(b.apiCost ?? (billingClassOfLocal(sep > 0 ? key.slice(0, sep) : 'deepseek', sep > 0 ? key.slice(sep + 1) : key, config) === 'plan' ? 0 : b.cost))
+      }
+      // 旧账本依次回退 byModel、会话内分模型明细、会话模型和未分模型合计。
+      const modelMapOf = src => {
+        if (!src || typeof src !== 'object') return {}
+        if (src.byProviderModel && Object.keys(src.byProviderModel).length) return src.byProviderModel
+        if (src.byModel && Object.keys(src.byModel).length) return Object.fromEntries(Object.entries(src.byModel).map(([k, v]) => [k.includes(':') ? k : 'deepseek:' + k, v]))
+        const rebuilt = {}
+        for (const s of Array.isArray(src.sessions) ? src.sessions : []) {
+          if (!s || typeof s !== 'object') continue
+          if (s.byProviderModel && Object.keys(s.byProviderModel).length) {
+            for (const [key, b] of Object.entries(s.byProviderModel)) addRow(rebuilt, key, b)
+          } else addRow(rebuilt, (s.provider || 'deepseek') + ':' + (s.model || 'unknown'), s)
+        }
+        if (Object.keys(rebuilt).length) return rebuilt
+        return fields.some(k => num(src[k]) > 0) ? { 'deepseek:legacy': src } : {}
+      }
+      const aggregate = source => {
+        const out = {}
+        const add = map => { for (const [key, b] of Object.entries(map ?? {})) addRow(out, key, b) }
+        if (source === 'today') add(modelMapOf(state.today))
+        else {
+          const end = Date.parse((state.meta?.dayKey || new Date().toISOString().slice(0, 10)) + 'T00:00:00Z')
+          for (const day of state.history ?? []) {
+            const stamp = Date.parse(day.date + 'T00:00:00Z')
+            if (stamp <= end && stamp >= end - 89 * 86400000) add(modelMapOf(day))
+          }
+        }
+        return Object.entries(out).map(([key, b]) => {
+          const sep = key.indexOf(':')
+          const provider = (sep > 0 ? key.slice(0, sep) : 'deepseek').toLowerCase()
+          const model = sep > 0 ? key.slice(sep + 1) : key
+          const tokens = b.input + b.output + b.cacheRead + b.cacheWrite + b.reasoning
+          const hitDen = b.cacheRead + b.input
+          return {
+            label: state.modelLabels?.[key] ?? (key === 'deepseek:legacy' ? t('modelStatsLegacy')
+              : (provider === 'deepseek' || provider === '' ? model : prettyProvider(provider) + ':' + model)),
+            key, ...b, tokens,
+            // 计费方式(issue #64):plan=订阅额度(费用为等值口径),api=按量计费。
+            cls: billingClassOfLocal(provider, model, config),
+            hitRate: hitDen > 0 ? b.cacheRead / hitDen : null,
+            // 缓存字段疑似未上报(issue #65 讨论):多轮长上下文却恒零命中,直连
+            // DeepSeek 的 prefix cache 几乎不可能(同会话第二轮起大量命中)——大概率
+            // 是中转/代理层剥掉了 usage 的缓存扩展字段。此时命中率不可统计、金额按
+            // 全未命中价计(上界),界面明确标注而非误导性的 0.0%。
+            cacheUnreported: cacheUnreportedOf(b),
+            blended: tokens > 0 && b.cost > 0 ? b.cost / tokens * 1e6 : null,
+            perUsd: b.cost > 0 ? tokens / b.cost : null,
+          }
+        }).filter(r => (r.tokens > 0 || r.cost > 0) && config.modelStatistics?.[r.key]?.[source === 'today' ? 'today' : 'summary'] !== false)
+      }
+      return aggregate(source).sort((a, b) => b.cost - a.cost || b.tokens - a.tokens)
+    }
+
+    function ModelStatsPanel(props) {
+      const { state, config, t, initialTab, draft, setDraft } = props
+      const [tab, setTab] = useState(initialTab === 'history' ? 'history' : 'today')
+      // 默认收起,保持设置页简洁;需要时点三角展开。
+      const [open, setOpen] = useState(false)
+      const rows = modelStatsRows(state, config, t, tab)
+      const pct = v => (Math.max(0, Math.min(1, v)) * 100).toFixed(1) + '%'
+      const maxCost = rows.reduce((m, r) => Math.max(m, r.cost), 0)
+      const maxTokens = rows.reduce((m, r) => Math.max(m, r.tokens), 0)
+      const maxPerUsd = rows.reduce((m, r) => Math.max(m, r.perUsd ?? 0), 0)
+      const tabBtn = (key, label) => el('button', {
+        className: 'cm-mstats-tab' + (tab === key ? ' active' : ''),
+        onClick: () => setTab(key),
+      }, label)
+      // 计费方式标记(issue #64):Plan 行附「Plan 订阅」小标签(费用为等值口径)。
+      const classChip = r => r.cls === 'plan'
+        ? el('span', { className: 'cm-plan-tag', title: t('billingClassLabel') + ' · ' + (planProviderLabelOf(planProviderIdOfLocal(r.provider, config, r.model), t) || t('billingClassPlan')) }, t('billingClassPlan'))
+        : null
+      const classSelect = r => el('select', { className: 'cm-input', title: t('billingClassLabel'),
+        value: config.planBilling?.models?.[r.key] === 'plan' && config.planBilling?.modelPlans?.[r.key] ? 'plan:' + config.planBilling.modelPlans[r.key] : config.planBilling?.models?.[r.key] ?? 'auto', disabled: draft === null,
+        onChange: event => {
+          const models = { ...(draft.planBilling?.models ?? {}) }
+          const modelPlans = { ...(draft.planBilling?.modelPlans ?? {}) }
+          const value = event.target.value
+          delete modelPlans[r.key]
+          if (value.startsWith('plan:')) { models[r.key] = 'plan'; modelPlans[r.key] = value.slice(5) }
+          else if (value === 'auto') delete models[r.key]
+          else models[r.key] = value
+          setDraft({ ...draft, planBilling: { ...draft.planBilling, models, modelPlans } })
+        } },
+        el('option', { value: 'auto' }, t('billingClassAuto')),
+        el('option', { value: 'plan' }, t('billingClassPlan')),
+        el('option', { value: 'api' }, t('billingClassApi')),
+        PLAN_PROVIDER_IDS_LOCAL.map(id => el('option', { key: id, value: 'plan:' + id }, t('billingClassPlan') + ' · ' + planProviderLabelOf(id, t))))
+      const barRow = (name, frac, barClass, valueText, tagNode) => el('div', { className: 'cm-mstats-row' },
+        tagNode ? el('div', { className: 'cm-mstats-label' },
+          el('span', { className: 'cm-mstats-name', title: name }, name), tagNode)
+          : el('span', { className: 'cm-mstats-name', title: name }, name),
+        el('div', { className: 'cm-mstats-barbg' },
+          el('div', { className: 'cm-mstats-bar ' + barClass, style: { width: pct(frac) } })),
+        el('span', { className: 'cm-mstats-val' }, valueText))
+      return el('div', { className: 'cm-budget' },
+        el('div', { className: 'cm-budget-head' },
+          collapseHeader(open, () => setOpen(!open), t('modelStatsTitle'))),
+        open ? el('div', { className: 'cm-collapse-body' },
+        el('div', { className: 'cm-mstats-tabs' },
+          tabBtn('today', t('modelStatsToday')),
+          tabBtn('history', t('modelStatsHistory'))),
+        rows.length === 0
+          ? el('p', { className: 'cm-note' }, t('modelStatsEmpty'))
+          : el(Fragment, null,
+            // 1) 费用排行(降序,橙色条;Plan 行附计费方式标记)。
+            el('div', { className: 'cm-mstats-h' }, t('modelStatsCostH')),
+            rows.map(r => el(Fragment, { key: 'c:' + r.label },
+              barRow(r.label, maxCost > 0 ? r.cost / maxCost : 0, 'cost', formatMoneyUsd(r.cost, config),
+                el(Fragment, null,
+                  classChip(r),
+                  classSelect(r),
+                  r.cacheUnreported ? el('span', { className: 'cm-plan-tag', title: t('modelStatsHitUnreportedTip') }, '⚠') : null)))),
+            // 2) Token 消耗(堆叠:输入/缓存/输出)。
+            el('div', { className: 'cm-mstats-h' }, t('modelStatsTokensH')),
+            el('div', { className: 'cm-mstats-legend' },
+              el('span', null, el('span', { className: 'cm-mstats-dot', style: { background: 'var(--dsw-alias-state-business-primary)' } }), t('modelStatsInput')),
+              el('span', null, el('span', { className: 'cm-mstats-dot', style: { background: '#ff9800' } }), t('modelStatsCache')),
+              el('span', null, el('span', { className: 'cm-mstats-dot', style: { background: '#34a853' } }), t('modelStatsOutput'))),
+            [...rows].sort((a, b) => b.tokens - a.tokens).map(r => el('div', { className: 'cm-mstats-row', key: 't:' + r.label },
+              el('span', { className: 'cm-mstats-name', title: r.label }, r.label),
+              el('div', { className: 'cm-mstats-barbg' },
+                el('div', { className: 'cm-mstats-seg in', style: { width: pct(maxTokens > 0 ? r.input / maxTokens : 0) } }),
+                el('div', { className: 'cm-mstats-seg cache', style: { width: pct(maxTokens > 0 ? (r.cacheRead + r.cacheWrite) / maxTokens : 0) } }),
+                el('div', { className: 'cm-mstats-seg out', style: { width: pct(maxTokens > 0 ? (r.output + r.reasoning) / maxTokens : 0) } })),
+              el('span', { className: 'cm-mstats-val' }, formatTokens(r.tokens)))),
+            // 3) 缓存命中率(绿条;无缓存流量的模型显示—;疑似未上报(issue #65
+            // 中转链路)显示「未上报?」并附说明——此时金额按全未命中价计,为上界)。
+            el('div', { className: 'cm-mstats-h' }, t('modelStatsHitH')),
+            [...rows].sort((a, b) => (b.hitRate ?? -1) - (a.hitRate ?? -1)).map(r => el(Fragment, { key: 'h:' + r.label },
+              barRow(r.label, r.hitRate ?? 0, 'hit',
+                r.cacheUnreported ? t('modelStatsHitUnreported')
+                  : r.hitRate === null ? '—' : (r.hitRate * 100).toFixed(1) + '%',
+                r.cacheUnreported ? el('span', { className: 'cm-plan-tag', title: t('modelStatsHitUnreportedTip') }, '⚠') : null))),
+            // 4) 性价比:每美元 token 数(紫条),右侧附综合单价。
+            el('div', { className: 'cm-mstats-h' }, t('modelStatsValueH')),
+            [...rows].sort((a, b) => (b.perUsd ?? -1) - (a.perUsd ?? -1)).map(r => el(Fragment, { key: 'v:' + r.label },
+              barRow(r.label, maxPerUsd > 0 ? (r.perUsd ?? 0) / maxPerUsd : 0, 'value',
+                r.perUsd === null ? '—' : formatTokens(r.perUsd) + ' tok/$' + (r.blended !== null ? ' · ' + t('modelStatsBlended', { price: '$' + r.blended.toFixed(2) }) : '')))),
+             el('p', { className: 'cm-mstats-note' }, t('modelStatsNote'))))
+        : null)
+    }
+
+    // ── Token Plan 用量统计(issue #64):每 1% 额度与满窗估算 + 日/周/月曲线 ──
+
+    /** Plan 提供商显示名(复用额度面板的 labelKey;Go 单独)。 */
+    function planProviderLabelOf(id, t) {
+      if (id === 'go') return 'OpenCode Go / Go Plus'
+      const added = { codex: 'Codex / ChatGPT', 'volcengine-agent': 'Volcengine Agent Plan', 'tencent-coding': 'Tencent Coding Plan', 'tencent-token': 'Tencent Token Plan', supergrok: 'SuperGrok' }
+      if (added[id]) return added[id]
+      const row = CODING_PLAN_ROWS.find(r => r.id === id)
+      return row !== undefined ? t(row.labelKey) : id
+    }
+    function PlanStatsPanel(props) { return el(BillingStatistics, { ...props, load: loadPlanSettings, mode: 'plan-stats' }) }
+
+    // ── 余额面板(设置页,按 balance.display 配置挂载) ────────────────────────
+
+    const displayOptions = t => [
+      el('option', { key: 'sidebar', value: 'sidebar' }, t('balanceSidebar')),
+      el('option', { key: 'settings', value: 'settings' }, t('balanceSettings')),
+      el('option', { key: 'both', value: 'both' }, t('balanceBoth')),
+      el('option', { key: 'off', value: 'off' }, t('off')),
+    ]
+    const cmMsg = m => (m != null ? el('div', { className: 'cm-msg ' + m.kind }, m.text) : null)
+    function SearchCoverageNote({ message, t }) {
+      const [shown, setShown] = useState(null)
+      const id = React.useId(), anchor = useRef(null)
+      useEffect(() => {
+        if (!shown) return
+        const outside = event => { if (!anchor.current?.contains(event.target)) setShown(null) }
+        const escape = event => { if (event.key === 'Escape') setShown(null) }
+        document.addEventListener('pointerdown', outside, true)
+        document.addEventListener('keydown', escape)
+        return () => { document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', escape) }
+      }, [shown])
+      return el('span', { ref: anchor, className: 'cm-search-note',
+        onPointerEnter: event => { if (event.pointerType === 'mouse') setShown(value => value ?? 'hover') },
+        onPointerLeave: () => setShown(value => value === 'hover' ? null : value),
+        onBlur: () => setShown(null),
+        onKeyDown: event => { if (event.key === 'Escape' && shown) { event.stopPropagation(); setShown(null) } } },
+        el('button', { type: 'button', 'aria-label': t('searchCoverageNote'), 'aria-expanded': !!shown, 'aria-controls': id,
+          onClick: () => setShown(value => value === 'pinned' ? null : 'pinned') }, el('span', { 'aria-hidden': true }, 'i')),
+        el('span', { id, className: 'cm-search-note-text', hidden: !shown }, message))
+    }
+
+    function BalancePanel(props) {
+      const { state, api, t, draft, setDraft } = props
+      const [busy, msg, doRefresh] = useQuotaRefresh(t, () => api.refreshBalance())
+      const balance = state.balance
+      const config = state.config
+      // 余额差对账(issue #18):drift 时在面板内展示警告行,开关随草稿保存。
+      const reconcile = state.reconcile
+      const reconcileOn = (draft?.balance ?? config.balance ?? {}).reconcile !== false
+      const toggleReconcile = event => {
+        if (draft === null || typeof setDraft !== 'function') return
+        setDraft({ ...draft, balance: { ...(draft.balance ?? config.balance ?? {}), reconcile: event.target.checked } })
+      }
+      const money = value => formatBalanceMoney(value, config, balance?.currency)
+      const body = balance.status === 'ok'
+        ? el('div', { className: 'cm-bal-line' },
+          el('span', null, t('balanceLine', {
+            total: money(balance.totalBalance),
+            granted: money(balance.grantedBalance),
+            toppedUp: money(balance.toppedUpBalance),
+            time: balance.fetchedAt > 0 ? new Date(balance.fetchedAt).toLocaleTimeString() : '—',
+          })))
+        : balance.status === 'error'
+          ? el('div', { className: 'cm-bal-line err' }, t('balanceQueryFailedHint', { message: balance.message || t('unknownError') }))
+          : el('div', { className: 'cm-bal-line' + (balance.message ? ' warn' : '') }, balance.message || t('balanceNotQueried'))
+      return el('div', { tabIndex: -1, 'data-balance-panel': '', className: 'cm-budget' },
+        el('div', { className: 'cm-budget-head' },
+          el('div', { className: 'cm-balance-heading' }, el('h3', { className: 'cm-h' }, t('accountBalance')),
+            reconcile?.searchMessage ? el(SearchCoverageNote, { message: reconcile.searchMessage, t }) : null),
+          el('button', { className: 'cm-btn small', onClick: doRefresh, disabled: busy }, busy ? t('refreshing') : t('refreshBalance'))),
+        body,
+        el('div', { className: 'cm-field' }, el('label', null, t('balanceSourceChoice')),
+          el('select', { className: 'cm-input', 'aria-label': t('balanceSourceChoice'), value: (draft?.balance ?? config.balance)?.source ?? 'auto', disabled: !draft,
+            onChange: e => setDraft({ ...draft, balance: { ...draft.balance, source: e.target.value } }) },
+          el('option', { value: 'auto' }, t('balanceSourceAuto')), el('option', { value: 'account' }, t('balanceSourceAccount')))),
+        el('p', { className: 'cm-hint' }, t('balanceSourceHint')),
+        el('label', null, t('balanceApiKey')),
+        el(AccountCredentialLauncher, { state, draft, setDraft, target: 'balance', configured: balance.keyConfigured, source: balance.keySource, t, api, placeholder: 'sk-…' }),
+        balanceWarning(reconcile) ? el('div', { className: 'cm-bal-line warn' }, '⚠ ' + balanceWarning(reconcile)) : null,
+        el('label', { className: 'cm-check' },
+          el('input', { type: 'checkbox', checked: reconcileOn, onChange: toggleReconcile }),
+          t('reconcileLabel')),
+        cmMsg(msg))
+    }
+
+    // ── 额度区统一卡片(订阅 / OpenCode Go / 网关 / 自定义余额共用外壳)──────────
+    // 四类来源归一成同一种卡片:开关在标题行最左、刷新按钮最右、点名称展开自己的配置。
+    // 展开状态只存组件内存,不写配置、不写 localStorage。
+
+    /** 统一卡片外壳。入参见下方各 XxxQuotaCard 的调用。 */
+    function QuotaCard(props) {
+      const card = useRef(null)
+      useEffect(() => { if (props.targeted) { card.current?.scrollIntoView({ block: 'start' }); card.current?.focus({ preventScroll: true }) } }, [props.targeted])
+      const { name, enabled, saved, busy, open, statusNode, configNode, errorMsg, onToggle, onRefresh, onLogin, loginRequired, onRemove, onToggleOpen, t } = props
+      const expandable = configNode != null
+      const [confirmRemove, setConfirmRemove] = useState(false)
+      const buttonAction = loginRequired ? onLogin : onRefresh
+      const buttonText = busy === true ? t(loginRequired ? 'loggingIn' : 'refreshing') : loginRequired ? t('loginCodingPlan') : t('refresh')
+      return el('div', { ref: card, 'data-quota-plan': props.planId, tabIndex: props.targeted ? -1 : undefined, className: 'cm-budget cm-quota-card' },
+        el('div', { className: 'cm-budget-head' },
+          el('label', { className: 'cm-check' },
+            el('input', { type: 'checkbox', 'aria-label': t('enable') + ': ' + name, checked: enabled === true, onChange: event => onToggle(event.target.checked) })),
+          el('div', { className: 'cm-quota-name' },
+            expandable ? collapseHeader(open === true, onToggleOpen, name) : el('h3', { className: 'cm-h' }, name)),
+          enabled && props.onSidebar ? el('label', { className: 'cm-check cm-quota-sidebar' },
+            el('input', { type: 'checkbox', checked: ['both', 'sidebar'].includes(props.display),
+              'aria-label': name + ' · ' + t('quotaSidebar'), onChange: event => props.onSidebar(event.target.checked ? 'both' : 'settings') }), t('quotaSidebar')) : null,
+          props.onHide && el('button', { type: 'button', className: 'cm-btn small', onClick: props.onHide,
+            'aria-label': t('quotaHide') + ' · ' + name }, t('quotaHide')),
+          onRemove ? confirmRemove ? el(Fragment, null,
+            el('button', { type: 'button', className: 'cm-btn small', onClick: () => { setConfirmRemove(false); onRemove() } }, t('quotaRemoveConfirm')),
+            el('button', { type: 'button', className: 'cm-btn small', onClick: () => setConfirmRemove(false) }, t('cancel')))
+            : el('button', { type: 'button', className: 'cm-btn small', onClick: () => setConfirmRemove(true) }, t('quotaRemove')) : null,
+          el('button', {
+            className: 'cm-btn small', onClick: buttonAction,
+            disabled: busy === true || enabled !== true || saved?.enabled !== true || saved.display === 'off' && saved.showInComposer !== true,
+            title: enabled !== true ? t('quotaEnableFirst') : saved?.enabled !== true || saved.display === 'off' && saved.showInComposer !== true ? t('quotaRefreshReady') : loginRequired ? t('loginCodingPlan') : t('refresh'),
+          }, buttonText)),
+        statusNode,
+        expandable && open === true ? el('div', { className: 'cm-collapse-body' }, configNode) : null,
+        errorMsg != null ? el('div', { className: 'cm-msg ' + errorMsg.kind }, errorMsg.text) : null)
+    }
+
+    /** 四类共用的刷新状态机(原四块各写一遍 try/catch,这里只留一份)。 */
+    function useQuotaRefresh(t, run) {
+      const [busy, setBusy] = useState(false)
+      const [msg, setMsg] = useState(null)
+      const pending = useRef(false)
+      const trigger = async () => {
+        if (pending.current) return
+        pending.current = true
+        setBusy(true)
+        setMsg(null)
+        try {
+          const result = await run()
+          setMsg({ kind: result.ok ? 'ok' : 'err', text: result.message })
+        } catch (error) {
+          setMsg({ kind: 'err', text: t('syncFailed', { message: error?.message ?? String(error) }) })
+        } finally {
+          pending.current = false
+          setBusy(false)
+        }
+      }
+      return [busy, msg, trigger]
+    }
+
+    /** 排序:已启用的排前面,两组内部各自保持默认顺序(纯由 enabled 派生,不落盘)。 */
+    const sortQuotaCards = cards => {
+      const on = cards.filter(card => card.enabled === true)
+      const off = cards.filter(card => card.enabled !== true)
+      return [...on, ...off]
+    }
+
+    /** 额度窗口行(Go 与 Coding Plan 共用):无百分比的文本窗口显示为纯文本行。 */
+    const quotaWindowRow = (t, label, win, direction, main, key = label) => {
+      if (win?.status === 'rate-limited') label += ' · ' + t('goLimited')
+      if (typeof win?.percent !== 'number') {
+        return el('div', { key, className: 'cm-go-row' + (main ? ' main' : '') },
+          el('span', { className: 'cm-go-label' }, label),
+          el('span', { className: 'cm-go-num' }, typeof win?.text === 'string' ? win.text : '—'))
+      }
+      const percent = Math.max(0, Math.min(100, Number(win.percent) || 0))
+      const barView = simpleBarByDirection(percent, direction)
+      const resets = typeof win.resetsAt === 'string' && win.resetsAt.length > 0
+        ? t('goResetAt', { time: new Date(win.resetsAt).toLocaleString() })
+        : ''
+      return el('div', { key, className: 'cm-go-row' + (main ? ' main' : '') },
+        el('span', { className: 'cm-go-label' }, label),
+        el('div', { className: 'cm-go-bar' },
+          el('div', { className: 'cm-go-fill', style: { width: barView.width + '%' } })),
+        el('span', { className: 'cm-go-num' }, barView.label === null ? '—' : t('goQuotaPercent', { percent: String(Math.round(barView.label)) })),
+        resets ? el('span', { className: 'cm-go-reset' }, resets) : null)
+    }
+    function CustomBalanceEntryPanel(props) {
+      return el(BillingStatistics, { ...props, mode: 'custom-balance', load: loadPlanSettings })
+    }
+
+    function GoQuotaSettings({ config, goQuota, draft, setDraft, t, api, connection }) {
+      const cfg = draft?.goQuota ?? config.goQuota
+      const set = (key, value) => { if (draft) setDraft({ ...draft, goQuota: { ...cfg, [key]: value } }) }
+      return el(Fragment, null,
+        connection,
+        [['display', 'goQuotaDisplayLabel'], ['main', 'goMainLabel']].map(([key, label]) => el('div', { key, className: 'cm-field' }, el('label', null, t(label)),
+          el('select', { className: 'cm-input', value: key === 'display' ? quotaPlacementValue(cfg, (draft ?? config).quotaStrip, 'go') : cfg[key], onChange: e => key === 'display' ? draft && setDraft({ ...draft, goQuota: { ...cfg, ...quotaPlacementPatch(e.target.value) } }) : set(key, e.target.value) }, key === 'display' ? quotaPlacementOptions(t) : ['rolling', 'weekly', 'monthly'].map((v, i) => el('option', { key: v, value: v }, t(['goWindowRolling', 'goWindowWeekly', 'goWindowMonthly'][i])))))),
+        el('div', { className: 'cm-field' }, el('label', null, t('goQuotaRefreshIntervalLabel')),
+          numInput({ value: cfg.refreshMinutes }, v => set('refreshMinutes', Math.min(1440, Math.max(1, Math.floor(v)))))),
+        el('label', null, t('goQuotaKeyLabel')),
+        el(AccountCredentialLauncher, { state: { config }, draft, setDraft, target: 'goQuota', configured: goQuota?.keyConfigured, source: goQuota?.keySource, t, api, placeholder: 'sk-…' }))
+    }
+
+    function GoQuotaCard(props) {
+      const { state, api, t, draft, setDraft } = props
+      const [open, setOpen] = useState(false)
+      const goQuota = state.goQuota ?? {}
+      const config = state.config
+      const enabled = draft?.goQuota?.enabled ?? config.goQuota?.enabled ?? false
+      const setGoQuota = (field, value) => {
+        if (draft === null) return
+        setDraft({ ...draft, goQuota: { ...(draft.goQuota ?? config.goQuota), [field]: value } })
+      }
+      const [busy, msg, doRefresh] = useQuotaRefresh(t, () => api.refreshGoQuota())
+      const mainKey = config.goQuota?.main === 'weekly' || config.goQuota?.main === 'monthly' ? config.goQuota.main : 'rolling'
+      const goOrder = [mainKey, ...['rolling', 'weekly', 'monthly'].filter(k => k !== mainKey)]
+      const goLabelOf = k => k === 'rolling' ? 'goWindowRolling' : k === 'weekly' ? 'goWindowWeekly' : 'goWindowMonthly'
+      const goWinOf = k => k === 'rolling' ? goQuota.rolling : k === 'weekly' ? goQuota.weekly : goQuota.monthly
+      const body = enabled === false
+        ? el('p', { className: 'cm-note' }, t('goQuotaDisabledNote'))
+        : goQuota.status === 'ok'
+          ? el('div', { className: 'cm-go-list' },
+      goOrder.map(k => quotaWindowRow(t, t(goLabelOf(k)), goWinOf(k), barDirectionOf(config, 'go'), k === mainKey)),
+            el('div', { className: 'cm-go-time' }, t('goQuotaFetchedAt', {
+              time: goQuota.fetchedAt > 0 ? new Date(goQuota.fetchedAt).toLocaleTimeString() : '—',
+            })))
+          : goQuota.status === 'error'
+            ? el('div', { className: 'cm-bal-line err' }, goQuota.message || t('unknownError'))
+            : goQuota.status === 'off' && goQuota.message
+              ? el('p', { className: 'cm-note' }, goQuota.message)
+              : el('div', { className: 'cm-bal-line' }, t('goQuotaNotQueried'))
+      return el(QuotaCard, {
+        display: (draft ?? config).goQuota?.display, onSidebar: value => setGoQuota('display', value),
+        onHide: props.onHide, name: t('goQuotaTitle'), enabled, saved: config.goQuota, busy, open, statusNode: el(Fragment, null, goQuota.accountLabel && el('strong', null, goQuota.accountLabel), body, props.accountRows), errorMsg: msg,
+        configNode: el(GoQuotaSettings, { config, goQuota, draft, setDraft, t, api, connection: props.connection }), onToggleOpen: () => setOpen(v => !v),
+        onToggle: value => setGoQuota('enabled', value),
+        onRefresh: doRefresh,
+        t,
+      })
+    }
+
+    // ── Coding Plan 额度面板(Anthropic / Z.ai·GLM / MiniMax,各家独立开关与凭据) ───
+
+    const CODING_PLAN_ROWS = [
+      { id: 'opendesign', labelKey: 'codingPlanOpendesign' },
+      { id: 'anthropic', labelKey: 'codingPlanAnthropic' },
+      { id: 'zai', labelKey: 'codingPlanZai' },
+      { id: 'minimax', labelKey: 'codingPlanMinimax' },
+      { id: 'kimi', labelKey: 'codingPlanKimi' },
+      { id: 'openrouter', labelKey: 'codingPlanOpenrouter' },
+      { id: 'siliconflow', labelKey: 'codingPlanSiliconflow' },
+      { id: 'commandcode', labelKey: 'codingPlanCommandcode' },
+      { id: 'ollama-cloud', labelKey: 'Ollama Cloud' },
+      { id: 'openkodo', labelKey: 'OpenKodo' },
+      { id: 'clinepass', labelKey: 'codingPlanClinepass' },
+      { id: 'scnet', labelKey: 'codingPlanScnet' },
+      { id: 'volcengine', labelKey: 'codingPlanVolcengine' },
+      // 火山 Agent Plan 与 Coding Plan 是同一账号下的两份订阅,额度接口不同,各占一张卡(issue #660)。
+      { id: 'volcengine-agent', labelKey: 'codingPlanVolcengineAgent' },
+      { id: 'qwen', labelKey: 'codingPlanQwen' },
+      { id: 'mimo', labelKey: 'codingPlanMimo' },
+      { id: 'baidu-coding', labelKey: 'codingPlanBaidu' },
+      { id: 'workbuddy', labelKey: 'wbT' },
+      { id: 'trae', labelKey: 'traeT' },
+      { id: 'factory', labelKey: 'codingPlanFactory' },
+    ]
+
+    /** 单个 Coding Plan 订阅卡片(11 家共用:开关在标题行,展示/间隔/计划额度/凭据收在展开区)。 */
+    let planSettingsPage
+    function loadPlanSettings() {
+      return planSettingsPage ??= require.async('./client.plan-accounts.js').then(module => module.mount({ formatTokens, collapseHeader, planProviderLabelOf, Tooltip, GoQuotaCard, sortQuotaCards, CODING_PLAN_ROWS, GATEWAY_PROVIDERS, miniMaxRow, miniMaxResetText, GATEWAY_PROVIDER_LABELS, useQuotaRefresh, miniMaxWindowsOf, MiniMaxPlanCard, barDirectionOf, quotaWindowRow, codingPlanWindowLabel, quotaLabel, codingPlanWindowEntries, numInput, CredentialField, QuotaCard, gatewayWindowReading, resolveLocale, formatMoneyUsd, formatBalanceMoney, quotaPlacementValue, quotaPlacementPatch, quotaPlacementOptions, displayOptions, BalanceBar, segmentsForCustomBalance, customBalanceUnitOf, customBalanceDetailText, formatCustomBalanceMoney, resolveCustomBalanceLabel })).catch(error => { planSettingsPage = null; throw error })
+    }
+    function PlanQuotaCard(props) { return el(BillingStatistics, { ...props, load: loadPlanSettings }) }
+    function AccountCredentialLauncher(props) {
+      const [open, setOpen] = useState(false)
+      return open || props.state.config.queryAccounts?.[props.target]?.accounts?.length
+        ? el(PlanQuotaCard, { ...props, mode: 'credential' })
+        : el(Fragment, null, el(CredentialField, props), el('button', { type: 'button', className: 'cm-btn small', onClick: () => setOpen(true) }, resolveLocale(props.state.config) === 'en' ? 'Manage accounts' : '管理账号'))
+    }
+
+    function QuotasSection(props) {
+      return el(PlanQuotaCard, { ...props, mode: 'quotas' })
+    }
+
+    // ── Token 用量统计(历史总量 + 每日格子热图;显示位置可配) ────────────────
+
+    const EN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+    /** 单日 token 总量(输入 + 缓存读写 + 输出)。 */
+    const dayTokensOf = day => (day.input ?? 0) + (day.output ?? 0) + (day.cacheRead ?? 0) + (day.cacheWrite ?? 0)
+
+    function UsagePanel(props) {
+      const costStore = props.useCost ? props.useCost(s => s) : undefined
+      const state = props.state ?? costStore?.state
+      if (!state) return null
+      const config = state.config
+      const locale = resolveLocale(config)
+      const t = props.t ?? makeT(locale)
+      const history = Array.isArray(state.history) ? state.history : []
+      if (history.length === 0) {
+        return el('div', null,
+          el('h3', { className: 'cm-h' }, t('usageTitle')),
+          el('p', { className: 'cm-empty' }, t('usageEmpty')))
+      }
+      const todayKey = state.meta?.dayKey ?? ''
+      // Codex 用量图风格:最近 26 周的方格热图(列 = 周、行 = 周一至周日),
+      // 格子 aspect-ratio 自适应,横向铺满整个设置页宽度;未来日与零消耗日同款格子,矩形完整;
+      // 月份标签在网格下方,标在月份变化的列;无星期标签(与参考样式一致)。
+      const byDate = new Map(history.map(day => [day.date, day]))
+      const dayKeyOf = d => {
+        const pad = n => String(n).padStart(2, '0')
+        return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+      }
+      const today = new Date()
+      today.setHours(0, 0, 0, 0)
+      const end = new Date(today)
+      end.setDate(end.getDate() + (6 - (today.getDay() + 6) % 7)) // 对齐到本周周日
+      const WEEKS = 26
+      const columns = []
+      const monthLabels = []
+      let lastMonth = -1
+      for (let w = WEEKS - 1; w >= 0; w -= 1) {
+        for (let i = 0; i < 7; i += 1) {
+          const d = new Date(end)
+          d.setDate(d.getDate() - (w * 7 + (6 - i)))
+          const day = byDate.get(dayKeyOf(d))
+          columns.push(day !== undefined ? { day, tokens: dayTokensOf(day) } : { day: { date: dayKeyOf(d) }, tokens: 0 })
+        }
+        const m = new Date(end)
+        m.setDate(m.getDate() - (w * 7 + 6))
+        monthLabels.push(m.getMonth() !== lastMonth ? (locale === 'en' ? EN_MONTHS[m.getMonth()] : String(m.getMonth() + 1) + '月') : '')
+        lastMonth = m.getMonth()
+      }
+      const maxDay = Math.max(...columns.map(x => x.tokens), 1)
+      const levelOf = tokens => {
+        const ratio = tokens / maxDay
+        return ratio < 0.25 ? 1 : ratio < 0.5 ? 2 : ratio < 0.75 ? 3 : 4
+      }
+      const cell = entry => {
+        const { day, tokens } = entry
+        const cls = 'cm-ug-cell' + (tokens > 0 ? ' l' + levelOf(tokens) : '') + (day.date === todayKey ? ' today' : '')
+        const tip = t('usageDay', {
+          date: day.date,
+          tokens: formatTokens(tokens),
+          input: formatTokens(day.input ?? 0),
+          cache: formatTokens((day.cacheRead ?? 0) + (day.cacheWrite ?? 0)),
+          output: formatTokens(day.output ?? 0),
+          calls: day.calls ?? 0,
+          cost: formatMoneyUsd(displayCostOf(day, config), config),
+        })
+        return el(Tooltip, { key: day.date, label: tip, side: 'top', delayMs: 200 },
+          el('div', { className: cls }))
+      }
+      const total = state.total
+      return el('div', { className: 'cm-ug' },
+        el('h3', { className: 'cm-h' }, t('usageTitle')),
+        el('div', { className: 'cm-ug-total' }, t('usageTotal', {
+          tokens: formatTokens(dayTokensOf(total)),
+          input: formatTokens(total.input ?? 0),
+          cache: formatTokens((total.cacheRead ?? 0) + (total.cacheWrite ?? 0)),
+          output: formatTokens(total.output ?? 0),
+          calls: total.calls ?? 0,
+        })),
+        el('div', { className: 'cm-ug-grid', style: { gridTemplateColumns: 'repeat(' + WEEKS + ',1fr)' } },
+          columns.map(cell)),
+        el('div', { className: 'cm-ug-months', style: { gridTemplateColumns: 'repeat(' + WEEKS + ',1fr)' } },
+          monthLabels.map((m, i) => el('span', { key: 'm' + String(i), className: 'cm-ug-monthc' }, m))))
+    }
+
+    // ── Codex 订阅兼容(契约 E) ────────────────────────────────────────────────
+    // 一次性提示与设置页 Codex 分区体积较大,整体搬到按需 chunk client.codex.js;
+    // 主包只留懒加载骨架:宿主未检出 Codex(installed/promptDue 非 true)时不加载 chunk。
+    function CodexLazy(props) {
+      return props.ready ? el(BillingStatistics, { ...props, load: props.api.loadCodex, quiet: props.view === 'prompt' }) : null
+    }
+
+    // 常驻 sidebar.footer.action 的挂载点:仅 promptDue 为 true 时挂 CodexCompatPrompt。
+    function CodexCompatPromptSlot(props) {
+      const snapshot = props.useCost?.(s => s)
+      const state = snapshot?.state
+      return el(CodexLazy, { ...props, state, view: 'prompt', ready: state?.codexCompat?.enabled === true && state?.codexCompat?.promptDue, locale: snapshot?.locale })
+    }
+
+    // 迁移阶段两个入口均保留完整配置；DSH 切换设置页用途时再改为 true。
+    const SETTINGS_DISPLAY_ONLY = false
+    function CostOverview(props) {
+      const snapshot = props.useCost?.(s => s)
+      return el(BillingStatistics, { state: snapshot?.state, snapshot, api: props.api, load: props.api.loadSettingsOverview,
+        helpers: { makeT, Card, BillingAccuracyNote, displayCostOf, quotaWindowRow, codingPlanWindowLabel, quotaLabel, formatBalanceMoney,
+          formatCustomBalanceMoney, CODING_PLAN_ROWS, UsagePanel, TodaySessions, BudgetBoxContent, useCodexQuota, codingPlanWindowEntries } })
+    }
+
+    function CostSection(props) {
+      const costStore = props.useCost ? props.useCost(s => s) : undefined
+      const api = props.api
+      const state = costStore?.state ?? null
+      const [draft, setDraft] = useState(null)
+      const [message, setMessage] = useState(null)
+      const [confirmFetch, setConfirmFetch] = useState(false)
+      const [confirmReset, setConfirmReset] = useState(false)
+      const [confirmImport, setConfirmImport] = useState(false)
+      const [busy, setBusy] = useState(false)
+      // 只渲染当前价格分区；模型定价为首屏，价格表和同步操作按需挂载。
+      const [pricingView, setPricingView] = useState('models')
+      // 设置页当前标签(issue #29):概览/额度/用量/价格/显示;仅切可见分区,不拆配置与保存逻辑。
+      const [activeTab, setTab] = useState('overview')
+      const commandPlan = state?.config?.codingPlans?.commandcode
+      const showCommandCode = commandPlan?.enabled === true || (state?.commandCodeKeyConfigured ?? commandPlan?.keyConfigured) === true
+      const codexInstalled = state?.codexCompat?.installed === true && state?.codexCompat?.enabled === true
+      const hiddenTab = activeTab === 'codex' && !codexInstalled || activeTab === 'commandcode' && !showCommandCode
+      const tab = hiddenTab ? 'overview' : activeTab === 'export' ? 'statistics' : activeTab
+      useEffect(() => { if (hiddenTab) setTab('overview') }, [hiddenTab])
+      const [quotaTarget, setQuotaTarget] = useState(null)
+      useEffect(() => {
+        if (tab !== 'overview' && quotaTarget === 'balance') { setQuotaTarget(null); return }
+        if (tab !== 'overview' || quotaTarget !== 'balance' || typeof document === 'undefined') return
+        const node = document.querySelector('[data-balance-panel]')
+        node?.scrollIntoView?.({ block: 'start' })
+        node?.focus?.({ preventScroll: true })
+      }, [tab, quotaTarget])
+      // 自动保存状态:idle(无改动) | saving | saved | error。
+      const [saveState, setSaveState] = useState({ status: 'idle', at: 0, error: null })
+      const savedRef = React.useRef(null)
+      // 最近一次已知的服务端配置对象:保存时按顶层键 diff,只提交真正改动的键。
+      const baselineRef = React.useRef(null)
+      // 本轮草稿的 diff 基点(冻结基线):草稿存在期间不随轮询推进,
+      // 保证防抖 diff 始终对照「草稿创建那一刻」的基线,只提交真正改动的键。
+      const draftBaseRef = React.useRef(null)
+      const saveQueue = React.useRef(Promise.resolve()), saveGeneration = React.useRef(0), flushSave = React.useRef(null)
+      useEffect(() => () => { flushSave.current?.() }, [])
+
+      useEffect(() => {
+        if (state !== null) {
+          const json = JSON.stringify(state.config)
+          // 轮询/其它来源的 state 刷新不得覆盖有未保存改动的草稿(#3 的周期轮询引入的回归):
+          // 草稿与已保存快照不一致(正在编辑)时保留草稿,待防抖保存落盘后再对齐。
+          setDraft(prev => {
+            const dirty = prev !== null && JSON.stringify(prev) !== savedRef.current
+            // 只有在没有未保存草稿时才推进两条基线;有脏草稿时保持冻结,
+            // 否则防抖 diff 会换成新基线,把未动过的键拿陈旧值重复提交(B-10 竞态)。
+            if (!dirty) {
+              baselineRef.current = state.config
+              draftBaseRef.current = state.config
+            }
+            return dirty ? { ...prev, activeLocale: state.config.activeLocale } : JSON.parse(json)
+          })
+          savedRef.current = json
+        }
+      }, [state])
+
+      // 草稿从无到有(首次编辑)时,把 diff 基点快照为当前基线(若尚未设置)。
+      useEffect(() => {
+        if (draft !== null && draftBaseRef.current === null && baselineRef.current !== null) {
+          draftBaseRef.current = baselineRef.current
+        }
+      }, [draft])
+
+      // Short debounce plus a single write queue; stale responses cannot mark a newer draft saved.
+      useEffect(() => {
+        const generation = ++saveGeneration.current
+        if (draft === null || api === undefined) return
+        const json = JSON.stringify(draft)
+        if (json === savedRef.current) { flushSave.current = null; return }
+        setSaveState(prev => (prev.status === 'saving' ? prev : { ...prev, status: 'saving' }))
+        const enqueue = () => { saveQueue.current = saveQueue.current.catch(() => {}).then(async () => {
+          if (generation !== saveGeneration.current) return
+          // 只提交发生变化的顶层键(diff 补丁):多窗口同开时,旧窗口的草稿
+          // 不再整份覆盖其它窗口已保存的改动(否则会互相回弹)。
+          // diff 基点取草稿创建时冻结的 draftBaseRef:期间到达的新 state 只推进
+          // baselineRef、不参与本次 diff,避免未编辑过的键以陈旧值被重复提交(B-10)。
+          const patch = {}
+          const base = draftBaseRef.current ?? baselineRef.current
+          if (base !== null && typeof base === 'object') {
+            for (const key of Object.keys(draft)) {
+              if (key === 'activeLocale' || draft[key] === base[key]) continue
+              if (JSON.stringify(draft[key]) !== JSON.stringify(base[key])) patch[key] = draft[key]
+            }
+          }
+          if (Object.keys(patch).length === 0) {
+            savedRef.current = json
+            setSaveState({ status: 'saved', at: Date.now(), error: null })
+            return
+          }
+          try {
+            await api.updateConfig(patch)
+            savedRef.current = json
+            // 保存成功后把 diff 基点推进到「基线 + 已提交补丁」的新配置,
+            // 与服务端实际状态对齐,下一轮 diff 从这里算起。
+            if (base !== null && typeof base === 'object') draftBaseRef.current = { ...base, ...patch }
+            if (generation === saveGeneration.current) setSaveState({ status: 'saved', at: Date.now(), error: null })
+          } catch (error) {
+            if (generation === saveGeneration.current) setSaveState({ status: 'error', at: 0, error: error?.message ?? String(error) })
+          }
+        }) }
+        flushSave.current = enqueue
+        const timer = setTimeout(enqueue, 120)
+        return () => { clearTimeout(timer) }
+      }, [draft, api])
+
+      useEffect(() => {
+        if (state !== null && costStore?.status === 'error' && costStore.error) setMessage({ kind: 'err', text: t('ledgerReadFailed', { message: costStore.error }) })
+      }, [costStore?.status, costStore?.error])
+
+      // 语言跟随当前草稿(切换语言立即生效),草稿为空时用已保存配置。
+      const locale = resolveLocale({ ...(draft ?? state?.config), activeLocale: costStore?.locale })
+      const t = makeT(locale)
+
+      if (costStore === undefined || state === null) {
+        return el('div', { className: 'cm-section', ref: api?.observeSidebarDocument, 'data-cm-follow-skin': state?.config?.followSkinTransparency ? '' : undefined },
+          el('p', { className: 'cm-empty' }, costStore?.status === 'loading' ? t('readingLedger') : t('ledgerUnavailable')),
+          costStore?.error && el('p', { className: 'cm-err', role: 'alert' }, t('ledgerReadFailed', { message: costStore.error })),
+          el('button', { className: 'cm-btn', disabled: costStore?.status === 'loading' || !api?.reload, onClick: api?.reload }, t('refresh')))
+      }
+      const config = state.config
+
+      const doFetch = async () => {
+        if (busy) return
+        setBusy(true)
+        setMessage(null)
+        try {
+          const result = await api.fetchPrices()
+          setMessage({ kind: result.ok ? 'ok' : 'err', text: result.message })
+          // 同步成功后,草稿整体对齐到返回的最新配置,价格表等显示立即刷新。
+          if (result.ok && result.state && typeof result.state.config === 'object') {
+            const json = JSON.stringify(result.state.config)
+            setDraft(JSON.parse(json))
+            savedRef.current = json
+          }
+        } catch (error) {
+          setMessage({ kind: 'err', text: t('syncFailed', { message: error?.message ?? String(error) }) })
+        } finally {
+          setBusy(false)
+          setConfirmFetch(false)
+        }
+      }
+      const doReset = async () => {
+        if (busy) return
+        setBusy(true)
+        try {
+          await api.resetHistory()
+          setMessage({ kind: 'ok', text: t('historyCleared') })
+        } catch (error) {
+          setMessage({ kind: 'err', text: t('clearFailed', { message: error?.message ?? String(error) }) })
+        } finally {
+          setBusy(false)
+          setConfirmReset(false)
+        }
+      }
+      // 导入安装前历史(issue #27):回放宿主全部会话日志,补账本缺失的日期/会话。
+      const doImportLegacy = async () => {
+        if (busy) return
+        setBusy(true)
+        setMessage(null)
+        try {
+          const result = await api.importLegacyHistory()
+          setMessage({ kind: 'ok', text: result.message })
+        } catch (error) {
+          setMessage({ kind: 'err', text: t('legacyImportFailed', { message: error?.message ?? String(error) }) })
+        } finally {
+          setBusy(false)
+          setConfirmImport(false)
+        }
+      }
+      const setField = (field, value) => {
+        if (draft === null) return
+        setDraft({ ...draft, [field]: value })
+      }
+      // 设置页标签(issue #29):按用途分五组,切换只改可见分区,不拆配置模型与保存逻辑。
+      const tabItems = [
+        ['overview', t('tabOverview')],
+        ['statistics', locale === 'en' ? 'Cost statistics' : '计费统计'],
+        ['quotas', t('tabQuotas')],
+        ...(showCommandCode ? [['commandcode', 'CommandCode']] : []),
+        ['usage', t('tabUsage')],
+        ['pricing', t('tabPricing')],
+        // Codex 订阅兼容只在宿主确认插件已安装且启用时显示。
+        ...(codexInstalled ? [['codex', 'Codex']] : []),
+        ['display', t('tabDisplay')],
+      ]
+      const warmTab = id => warmPage(({ statistics: api.loadStatistics, pricing: api.loadOpenRouter, codex: api.loadCodex })[id], { state })
+      // 自动保存状态常驻标签栏右侧:在任意标签页改动配置都能看到保存反馈。
+      const saveBadge = saveState.status === 'saving'
+        ? el('span', { className: 'cm-hint' }, t('saving'))
+        : saveState.status === 'error'
+          ? el('span', { className: 'cm-msg err' }, t('autoSaveFailed', { message: saveState.error ?? '' }))
+          : el('span', { className: 'cm-hint' }, saveState.status === 'saved' ? t('autoSavedAt', { time: new Date(saveState.at).toLocaleTimeString() }) : t('autoSaveHint'))
+      return el('div', { className: 'cm-section', ref: api?.observeSidebarDocument, 'data-cm-follow-skin': state?.config?.followSkinTransparency ? '' : undefined },
+        // 标签栏:概览/额度/用量/价格/显示;右侧为全局自动保存状态。
+        el('div', { className: 'cm-tabs-row' },
+          el('div', { className: 'cm-tabs', role: 'tablist' },
+            tabItems.map(([id, label]) => el('button', {
+              key: id, type: 'button', role: 'tab', 'aria-selected': String(tab === id),
+              className: 'cm-tab' + (tab === id ? ' active' : ''),
+              onMouseEnter: () => warmTab(id),
+              onFocus: () => warmTab(id),
+              onClick: () => setTab(id),
+            }, label))),
+          saveBadge),
+        el(BillingStatistics, { state, api, load: api.loadCommunity, locale, quiet: true }),
+        // 操作结果提示(价格同步/历史导入/清除):全局展示,不随触发按钮所在标签页。
+        cmMsg(message),
+        tab === 'commandcode' && el(BillingStatistics, { state, api, load: api.loadCommandCode }),
+        tab === 'statistics' ? el(BillingStatistics, { state, api, autoExport: activeTab === 'export' }) : null,
+        // ── 概览:汇总卡片、今日会话、预算、官方余额 ──
+        tab === 'overview' ? el(Fragment, { key: 'overview' },
+        // 汇总卡片(今日卡片受 hideTodayCost 门控,issue #46;金额为真金白银口径,issue #64)
+        el('div', { className: 'cm-overview-grid' },
+        el('div', { className: 'cm-cards', style: { '--cm-overview-count': config.hideTodayCost === true ? 2 : 3 } },
+          config.hideTodayCost === true ? null : el(Card, {
+            title: t('cardToday'),
+            value: formatMoneyUsd(displayCostOf(state.today, config), config),
+            sub: t('callsTokens', {
+              calls: state.today.calls,
+              input: formatTokens(state.today.input),
+              cache: formatTokens(state.today.cacheRead + state.today.cacheWrite),
+              output: formatTokens(state.today.output),
+            }),
+          }),
+          el(Card, {
+            title: t('cardMonth'),
+            value: formatMoneyUsd(displayCostOf(state.month, config), config),
+            sub: t('callsTokens', {
+              calls: state.month.calls,
+              input: formatTokens(state.month.input),
+              cache: formatTokens(state.month.cacheRead + state.month.cacheWrite),
+              output: formatTokens(state.month.output),
+            }),
+          }),
+          el(Card, {
+            title: t('cardTotal'),
+            value: formatMoneyUsd(displayCostOf(state.total, config), config),
+            sub: t('cardTotalSub', { calls: state.total.calls }),
+          }))),
+        el(BillingStatistics, { state, t, api, load: api.loadPricing, mode: 'external', quiet: true, helpers: { Card, displayCostOf } }),
+        // 快照时点与 tokens 口径脚注(用户实测对账疑问:官方 5.64 vs 本地 5.78):
+        // 防抖落盘产生分钟级时差;reasoning 由 API 单列上报但不计费,token 合计
+        // 天然对不齐,引导以金额对账。
+        el('p', { className: 'cm-note', key: 'cards-footnote' }, t('cardsFootnote')),
+        el(BillingAccuracyNote, { state }),
+        el(BillingStatistics, { state, api, load: api.loadPricing, mode: 'check', quiet: true, onPrices: () => { setTab('pricing'); setPricingView('tools') } }),
+        // 宿主/浏览器时区错位提示(issue #74):宿主以非本地时区运行时,「今日」
+        // 的日界与用户感知不同(本地午夜后的调用记前一日),避免误判为漏计。
+        (() => {
+          const tzMismatch = timezoneMismatchOf(state)
+          return tzMismatch !== null
+            ? el('p', { className: 'cm-note', key: 'tz-hint' }, t('timezoneHint', { host: tzMismatch.hostLabel, browser: tzMismatch.browserLabel }))
+            : null
+        })(),
+        // 「含 Plan 总额」快捷开关:紧贴汇总卡片下方,切换全部金额展示口径
+        // (关 = 真金白银 API 渠道;开 = 含 Plan 订阅等值),随自动保存即时生效。
+        el('label', { className: 'cm-cards-toggle', title: t('cardsTogglePlanTotalHint') },
+          el('input', {
+            type: 'checkbox',
+            checked: (draft ?? config).showTotalWithPlan === true,
+            onChange: event => {
+              const base = draft ?? config
+              if (base == null) return
+              setDraft({ ...base, showTotalWithPlan: event.target.checked })
+            },
+          }),
+          el('span', null, t('cardsTogglePlanTotal'))),
+        el(BillingStatistics, { state, api, load: api.loadPricing, mode: 'billing', draft, setDraft, locale }),
+        // 今日会话
+        el('div', { className: 'cm-stack' },
+          el('div', { className: 'cm-budget-head' },
+            el('h3', { className: 'cm-h' }, t('todaySessions')),
+            el('button', { type: 'button', className: 'cm-btn small', onClick: () => setTab('export') }, locale === 'en' ? 'Export cost records' : '导出费用记录')),
+          el(TodaySessions, { state, t })),
+        // 预算
+        el(BudgetPanel, { state, draft, setDraft, t }),
+        // 官方余额(按显示配置;hideOfficialBalance 开启时整体不渲染,issue #45;从显示设置跳转时允许定位)
+        (config.balance?.display === 'settings' || config.balance?.display === 'both' || quotaTarget === 'balance') && config.hideOfficialBalance !== true
+          ? el(BalancePanel, { state, api, t, draft, setDraft })
+          : null)
+        : null,
+        // ── 额度:订阅 / OpenCode Go / 网关 / 自定义余额统一成一串卡片 ──
+        tab === 'quotas' ? el(QuotasSection, { key: 'quotas', state, api, t, draft, setDraft, openDisplay: () => setTab('display'), targetPlan: quotaTarget })
+        : null,
+        // ── 用量:热图、按模型统计、历史、按会话统计、历史数据操作 ──
+        tab === 'usage' ? el(Fragment, { key: 'usage' },
+        // Token 用量统计(position=cost 时留在费用分节;移至通用/独立分节后不在此渲染)
+        (!USAGE_POSITION_SWITCHABLE || (config.usage?.position ?? 'cost') === 'cost')
+          ? el(UsagePanel, { state, t, locale })
+          : null,
+        // 按模型统计(今日/近90天:费用、token、缓存命中率、性价比)
+        el(ModelStatsPanel, { state, config: draft ?? config, t, draft, setDraft }),
+        // Token Plan 用量统计(issue #64):每 1% 额度与满窗估算 + 日/周/月曲线
+        el(PlanStatsPanel, { state, config: draft ?? config, t }),
+        // 历史(三角折叠面板;日期行可再展开会话明细)
+        el(HistoryPanel, { state, api }),
+        // 按会话统计(全部历史,不分日期;issue #22)
+        el(SessionRankPanel, { state, api }),
+        el(BillingStatistics, { state, api, load: api.loadBillingStorage, draft, setDraft, locale,
+          disabled: saveState.status === 'saving' || (draft ?? config).billingStorageRetentionDays !== config.billingStorageRetentionDays }),
+        // 历史数据操作(导入安装前历史/清除全部历史;与用量统计同组)
+        el('div', null,
+          el('h3', { className: 'cm-h' }, t('historyDataTitle')),
+          el('div', { className: 'cm-buttons' },
+            confirmImport
+              ? el(Fragment, null,
+                el('span', { className: 'cm-hint' }, t('confirmImportLegacy')),
+                el('button', { className: 'cm-btn', onClick: doImportLegacy, disabled: busy }, t('apply')),
+                el('button', { className: 'cm-btn', onClick: () => setConfirmImport(false) }, t('cancel')))
+              : el('button', { className: 'cm-btn', onClick: () => setConfirmImport(true), disabled: busy }, t('importLegacy')),
+            confirmReset
+              ? el(Fragment, null,
+                el('span', { className: 'cm-hint' }, t('confirmReset')),
+                el('button', { className: 'cm-btn danger', onClick: doReset, disabled: busy }, t('confirmClear')),
+                el('button', { className: 'cm-btn', onClick: () => setConfirmReset(false) }, t('cancel')))
+              : el('button', { className: 'cm-btn danger', onClick: () => setConfirmReset(true), disabled: busy }, t('clearAllHistory'))),
+          el('p', { className: 'cm-note' }, t('legacyImportNote'))))
+        : null,
+        // ── Codex:订阅兼容检出与历史用量并入(契约 E,组件在按需 chunk client.codex.js) ──
+        tab === 'codex' ? el(CodexLazy, { key: 'codex', state, api, t, locale, view: 'panel', ready: codexInstalled })
+        : null,
+        // ── 显示:界面语言、徽章/侧边栏位置、图框开关等 ──
+        tab === 'display' ? el(Fragment, { key: 'display' },
+        // 存量明文密钥未迁出提示(v1.6.8):仅在确有密钥无法自动导入凭据库时出现。
+        state?.secretMigration?.pending?.length > 0
+          ? el(SecretMigrationNotice, { pending: state.secretMigration.pending, t })
+          : null,
+        // 显示设置：独立加载的交互预览，共用草稿与自动保存。
+        el(BillingStatistics, { state: { ...state, displayPreviewCodex: codexQuotaCache.source === (state.config.codexQuotaSource ?? 'auto') ? codexQuotaSnapshot() : { status: 'idle', windows: {} } }, api, load: api.loadDisplay, draft, setDraft, t, locale,
+          numInput, displayOptions, quotaPlacementValue, quotaPlacementPatch, quotaPlacementOptions, USAGE_POSITION_SWITCHABLE, formatMoneyUsd,
+          planOptions: CODING_PLAN_ROWS.map(row => [row.id, t(row.labelKey)]),
+          onNavigate: (page, plan) => { setQuotaTarget(plan); setTab(page) },
+          renderSidebar: (preview, data = state, examples = true) => renderSidebarFooter({ ...data, config: preview }, true, undefined, true, undefined, examples),
+          renderCorner: data => el(CornerChips, { useCost: () => ({ state: data }) }),
+          renderStyleSample: (preview, data = state, examples = true) => {
+            if (preview.sidebarStyle === 'entry' && !preview.sidebarSimple) {
+              return el('div', { className: 'cm-footer-stack', style: { alignItems: 'flex-start' } },
+                el('span', { className: 'cm-btn small', style: { display: 'inline-grid', placeItems: 'center', width: '36px', height: '36px', padding: 0, borderRadius: '12px' } }, el(WalletIcon, { size: 18 })))
+            }
+            if (!examples || preview.sidebarStyle === 'icons') return renderSidebarFooter({ ...data, config: preview }, true, undefined, true)
+            const simple = preview.sidebarSimple === true
+            const sampleConfig = { ...preview, peakNotice: false, hideBudget: false, hideTodayCost: false,
+              budget: { ...preview.budget, enabled: true, amount: Number(preview.budget?.amount) > 0 ? preview.budget.amount : 100 } }
+            const sampleState = { ...data, config: sampleConfig }
+            const windows = miniMaxWindowsOf(data.codingPlans?.minimax?.windows ?? {})
+            return el('div', { className: 'cm-footer-stack' + (simple ? ' simple' : preview.sidebarStyle === 'compact' ? ' compact' : '') },
+              el(BudgetBoxContent, { state: sampleState, wide: true, summary: simple }),
+              el(MiniMaxPlanCard, { five: windows.five ?? { percent: 24 }, seven: windows.seven ?? { percent: 18 }, fetchedAt: 0, t, wide: true, direction: barDirectionOf(preview, 'plan') }))
+          } }))
+        : null,
+        // ── 价格:峰谷计价、价格表、模型名匹配、官方价格同步、OpenRouter 公开报价 ──
+        tab === 'pricing' ? el('div', { key: 'pricing', className: 'cm-pricing-page' },
+        el('div', { className: 'cm-pricing-heading' },
+          el('div', null, el('h3', { className: 'cm-h' }, locale === 'en' ? 'Pricing' : '价格设置'), el('p', { className: 'cm-note' }, locale === 'en' ? 'New prices apply to future calls. Historical costs keep their original rates.' : '价格修改用于后续调用，历史费用沿用原价格。')),
+          el('span', { className: 'cm-pricing-unit' }, locale === 'en' ? 'Per 1M tokens' : '每百万 Token')),
+        el('div', { className: 'cm-pricing-nav', role: 'tablist', 'aria-label': locale === 'en' ? 'Pricing sections' : '价格分区' },
+          [['models', '模型定价', 'Model pricing'], ['catalog', '参考价格表', 'Price tables'], ['tools', '同步与规则', 'Sync & rules']].map(([key, zh, en]) => el('button', { key, id: 'cm-pricing-' + key, type: 'button', role: 'tab', 'aria-selected': pricingView === key, 'aria-controls': 'cm-pricing-panel', tabIndex: pricingView === key ? 0 : -1, className: 'cm-pricing-nav-item' + (pricingView === key ? ' active' : ''), onClick: () => setPricingView(key), onKeyDown: event => { const keys = ['models', 'catalog', 'tools']; const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0; if (step) { event.preventDefault(); const next = keys[(keys.indexOf(key) + step + 3) % 3]; setPricingView(next); event.currentTarget.parentElement.querySelector('#cm-pricing-' + next)?.focus() } } }, locale === 'en' ? en : zh))),
+        el('div', { id: 'cm-pricing-panel', className: 'cm-pricing-content', role: 'tabpanel', 'aria-labelledby': 'cm-pricing-' + pricingView },
+        pricingView === 'models' ?
+        el(BillingStatistics, { state, api, load: api.loadPricing, mode: 'matching', draft, setDraft, t, locale, resolveClientPrice, prettyProviderKey, setField, priceEditor: { priceFactor, priceMultiplierSettings, priceAt } }) : null,
+        // 参考价格表：只在此分区挂载；未直接显示的模型保留在厂商分组。
+        pricingView === 'catalog' ? el('div', { className: 'cm-pricing-catalog' },
+          el('h3', { className: 'cm-h' }, t('priceTableTitle')),
+          el(BillingStatistics, { state, api, load: api.loadPricing, mode: 'catalog', draft, setDraft, t, locale, priceEditor: { priceAt, priceFactor, normalizeClientTier },
+            hasUnsavedChanges: () => JSON.stringify(draft) !== savedRef.current })) : null,
+        pricingView === 'tools' ? el('div', { className: 'cm-pricing-tools' },
+        el('section', { className: 'cm-pricing-tool' }, el(PeakPanel, { state, draft, setDraft, t, api }), el(BillingStatistics, { state, api, load: api.loadPricing, mode: 'schedule', draft, setDraft, locale })),
+        el('section', { className: 'cm-pricing-tool' }, el(BillingStatistics, { state, api, load: api.loadPricing, mode: 'history', locale, disabled: busy || JSON.stringify(draft) !== savedRef.current })),
+        // 官方价格同步(与价格表同组;自动保存状态已移至标签栏常驻)
+        el('section', { className: 'cm-pricing-tool' },
+          el('h3', { className: 'cm-h' }, t('dataSync')),
+          (draft ?? config).currency === 'CNY' && (draft ?? config).prices?.currency !== 'CNY'
+            ? el('div', { className: 'cm-note', role: 'status' },
+              t('pricingCnyHint', { rate: (draft ?? config).exchangeRate }),
+              (draft ?? config).pricingCurrency !== 'CNY' ? el('button', { className: 'cm-btn small', disabled: busy, onClick: () => setField('pricingCurrency', 'CNY') }, t('pricingCurrencyCny')) : null)
+            : null,
+          // 官方价格币种(issue #47):决定同步抓取英文(美元)还是中文(人民币)官方页。
+          el('div', { className: 'cm-field' },
+            el('label', null, t('pricingCurrencyLabel')),
+            el('select', {
+              className: 'cm-input',
+              value: draft?.pricingCurrency === 'CNY' ? 'CNY' : 'USD',
+              onChange: event => setField('pricingCurrency', event.target.value),
+            },
+              el('option', { value: 'USD' }, t('pricingCurrencyUsd')),
+              el('option', { value: 'CNY' }, t('pricingCurrencyCny'))),
+            el('p', { className: 'cm-note' }, t('pricingCurrencyNote'))),
+          el('div', { className: 'cm-buttons' },
+            confirmFetch
+              ? el(Fragment, null,
+                el('span', { className: 'cm-hint' }, t('confirmFetch')),
+                el('button', { className: 'cm-btn', onClick: doFetch, disabled: busy }, t('apply')),
+                el('button', { className: 'cm-btn', onClick: () => setConfirmFetch(false) }, t('cancel')))
+              : el('button', { className: 'cm-btn', onClick: () => setConfirmFetch(true), disabled: busy }, t('syncFromDocs'))),
+          el('p', { className: 'cm-note' },
+            t('lastSync', { time: config.fetchedAt !== null ? new Date(config.fetchedAt).toLocaleString() : t('neverSynced') })
+            + t('source', { source: config.priceSource === 'official' ? t('sourceOfficial') : t('sourceBundled') })),
+          // 同步范围消歧(issue #85):同步按钮只抓 DeepSeek 官方定价页,第三方目录价
+          // (z-ai / Kimi / Qwen 等)不随该按钮更新——随插件版本发布维护,可在价格表
+          // 展开对应厂商编辑,或用「模型名匹配」为任意模型指定价格条目。
+          el('p', { className: 'cm-note' }, t('syncScopeNote'))),
+        // OpenRouter 公开报价(只读查阅,非必做设置):放在价格标签末尾,先呈现要操作的
+        // 设置项;它本身是按需加载块,靠后渲染等于延后加载,不增加首屏开销。
+        el('section', { className: 'cm-pricing-tool' }, el(BillingStatistics, { state, api, load: api.loadOpenRouter }))) : null))
+        : null,
+        el(BillingStatistics, { state, api, load: api.loadCommunity, locale, quiet: true, footer: true }))
+    }
+
+    // ── 插件主体 ────────────────────────────────────────────────────────────
+
+    const inject = ['remote']
+
+    async function apply(ctx) {
+      const remote = ctx.remote
+      if (remote === undefined || typeof remote.$mount !== 'function') return
+      const unmount = await remote.$mount(CONTRIBUTION)
+      ctx.effect(() => () => { unmount() }, 'cost-meter: remote contribution')
+      const costMeter = ctx.get('remote.costMeter')
+      if (costMeter === undefined) return
+      let subsRpc = null, desktopSubs, loadingSubs
+      ctx.inject(['connection'], connectionCtx => connectionCtx.effect(() => {
+        const rpc = connectionCtx.get('connection')?.rpc
+        subsRpc = rpc ?? null
+        desktopSubs?.setRpc(subsRpc)
+        resetCodexQuota(rpc, () => costMeter.getPiAiCodexQuota(), () => costMeter.getChatgptSubQuota())
+        notifyCodexQuota()
+        return () => {
+          if (subsRpc === rpc) { subsRpc = null; desktopSubs?.setRpc(null) }
+          if (codexQuotaCache.rpc === rpc) { resetCodexQuota(null); notifyCodexQuota() }
+        }
+      }, 'cost-meter: Codex quota transport'))
+      const readLocale = () => {
+        try { return supportedLocale(ctx.get('locale')?.getSnapshot?.().active) }
+        catch { return null }
+      }
+      let desktopTrae, loadingTrae, desktopAgy, loadingAgy, agyDisposed = false
+      ctx.effect(() => () => { agyDisposed = true; desktopAgy?.dispose(); desktopSubs?.dispose(); desktopTrae?.dispose() }, 'cost-meter: Desktop quota transport')
+      const store = makeStore({ status: 'loading', error: null, state: null }, snapshot => {
+        const locale = readLocale() || supportedLocale(snapshot.state?.meta?.locale) || detectBrowserLocale()
+        if (!desktopTrae && !loadingTrae && snapshot.state?.codingPlans?.trae?.browserFallback && require.async) {
+          loadingTrae = require.async('./client.trae-quota.js').then(module => {
+            if (agyDisposed) return
+            const update = () => store.set(store.getSnapshot())
+            desktopTrae = module.mount(update)
+            update()
+          }).catch(() => {}).finally(() => { loadingTrae = null })
+        }
+        if (desktopTrae && snapshot.state) snapshot = { ...snapshot, state: desktopTrae.decorate(snapshot.state, locale) }
+        if (!desktopAgy && !loadingAgy && snapshot.state?.gatewayQuotas?.some(row => row.browserAccessDenied) && require.async) {
+          loadingAgy = require.async('./client.agy-quota.js').then(module => {
+            if (agyDisposed) return
+            const update = () => store.set(store.getSnapshot())
+            desktopAgy = module.mount(update)
+            update()
+          }).catch(() => {}).finally(() => { loadingAgy = null })
+        }
+        if (!desktopSubs && !loadingSubs && snapshot.state?.config?.gatewayQuotas?.sources?.some(row => row.type === 'subscriptions' && row.enabled && row.display !== 'off') && require.async) {
+          loadingSubs = require.async('./client.subscriptions-quota.js').then(module => {
+            if (agyDisposed) return
+            const update = () => store.set(store.getSnapshot())
+            desktopSubs = module.mount(update, subsRpc)
+            update()
+          }).catch(() => {}).finally(() => { loadingSubs = null })
+        }
+        if (desktopAgy && snapshot.state) snapshot = { ...snapshot, state: desktopAgy.decorate(snapshot.state, locale) }
+        if (desktopSubs && snapshot.state) snapshot = { ...snapshot, state: desktopSubs.decorate(snapshot.state, locale) }
+        return { ...snapshot, locale, ...(snapshot.state ? { state: { ...snapshot.state, config: { ...snapshot.state.config, activeLocale: locale } } } : {}) }
+      })
+
+      // RPC 层错误兜底文案(按当前配置语言)。
+      const rpcT = () => makeT(resolveLocale(store.getSnapshot().state?.config || { activeLocale: store.getSnapshot().locale }))
+
+      const call = async (method, args) => {
+        const result = await costMeter[method](...(args ?? []))
+        if (result === null || typeof result !== 'object' || result.ok !== true) {
+          throw new Error(result?.error?.message ?? rpcT()('rpcFailed', { method }))
+        }
+        return result.value
+      }
+      // 宿主 RPC 返回完整 state 的统一落点(ready + 清错误)。
+      const refreshState = state => { store.set({ status: 'ready', error: null, state }); return state }
+      let lastPoll = Date.now()
+      let reloading = false
+      let active = true, retrySeconds = 1
+      let retriedOpenDesignAt
+      let configRevision = 0, savingConfig = 0, configWrites = Promise.resolve()
+      // 宿主在价格表版本未变时省略 config.prices(占轮询载荷 56%):此时沿用上一份,
+      // 保证 config.prices 在客户端始终存在(渲染与改价逻辑都按它非空处理)。
+      // 版本号相同即价格表逐字节相同,因此沿用上一份与用新下发的那份等价;
+      // 版本号缺失(旧宿主)或不相同时一律用新下发的那份(其中必含完整价格表)。
+      const withCarriedPrices = (next, previous) => {
+        if (typeof next?.pricesRev !== 'string' || next.pricesRev !== previous?.pricesRev) return next
+        const carried = previous?.config?.prices
+        if (carried === undefined) return next
+        return { ...next, config: { ...next.config, prices: carried } }
+      }
+      const reload = async () => {
+        if (!active || reloading || savingConfig) return
+        const revision = configRevision
+        const current = () => active && revision === configRevision && savingConfig === 0
+        reloading = true
+        lastPoll = Date.now()
+        const prev = store.getSnapshot()
+        if (prev.state === null) store.set({ ...prev, status: 'loading' })
+        try {
+          // 已知价格表版本号时回传:宿主版本一致就不重发 config.prices(占轮询载荷
+          // 56%)。首屏(getLocalState)不发,保证拿到的第一份必定完整。
+          const knownRev = prev.state?.pricesRev
+          const state = await call(prev.state === null ? 'getLocalState' : typeof knownRev === 'string' ? 'getStateSince' : 'getState', typeof knownRev === 'string' ? [knownRev] : [])
+          if (!current()) return
+          retrySeconds = 1
+          store.set({ status: 'ready', error: null, state: withCarriedPrices(state, prev.state) })
+          if (prev.state === null) {
+            if (state.codingPlans?.opendesign?.status === 'loading') {
+              // Publish the workspace quota as soon as it finishes, even if
+              // another provider is still busy. A completed request stays cached.
+              const plan = await call('getOpenDesignState').catch(() => null)
+              if (!current()) return
+              if (plan) store.set({ status: 'ready', error: null, state: plan })
+            }
+            const fresh = await call('getState')
+            if (current()) store.set({ status: 'ready', error: null, state: withCarriedPrices(fresh, state) })
+          }
+          // activeLocale 只属于本客户端快照,持久化配置始终保留 auto。
+        } catch (error) {
+          if (!current()) return
+          if (prev.state === null) lastPoll = Date.now()
+          retrySeconds = Math.min(retrySeconds * 2, 60)
+          store.set({ status: 'error', error: error?.message ?? String(error), state: store.getSnapshot().state ?? prev.state })
+        } finally {
+          reloading = false
+        }
+      }
+      ctx.effect(() => ctx.on('connection/reset', () => { void reload() }), 'cost-meter: reconnect reload')
+      // 侧边栏「今日费用/余额」与设置页看板依赖 getState 快照渲染,没有推送通道:
+      // 默认 60s 轮询,启用模型卡片时按其 10–60s 设置(页面隐藏时跳过) + visibilitychange 重新可见时立即刷新,避免冻结在加载时刻(#3)。
+      const pollTimer = setInterval(() => {
+        const state = store.getSnapshot().state, cfg = state?.config.sidebarModels
+        const retryAt = state?.codingPlans?.opendesign?.retryAt
+        if (!document.hidden && !savingConfig && retryAt > 0 && Date.now() >= retryAt && retriedOpenDesignAt !== retryAt) {
+          retriedOpenDesignAt = retryAt
+          const revision = configRevision
+          void call('getOpenDesignState').then(fresh => {
+            const latest = store.getSnapshot()
+            const plans = latest.state?.codingPlans
+            if (active && configRevision === revision && plans?.opendesign?.retryAt === retryAt && fresh.codingPlans?.opendesign) {
+              store.set({ ...latest, state: { ...latest.state, codingPlans: { ...plans, opendesign: fresh.codingPlans.opendesign } } })
+            }
+          }).catch(() => {})
+        }
+        // 热安装首屏可早于 Host RPC 注册；失败后按 2/4/8/.../60 秒恢复，只重试读取。
+        const seconds = !state ? retrySeconds : cfg?.enabled || cfg?.dock ? cfg.refreshSeconds : 60
+        if (!document.hidden && Date.now() - lastPoll >= (seconds || 60) * 1000) void reload()
+      }, 1000)
+      ctx.effect(() => () => { active = false; clearInterval(pollTimer) }, 'cost-meter: poll timer')
+      const refreshLocale = () => {
+        if (!active || ctx.fiber?.uid === null) return
+        const snapshot = store.getSnapshot()
+        const locale = readLocale() || supportedLocale(snapshot.state?.meta?.locale) || detectBrowserLocale()
+        if (locale !== snapshot.locale) store.set(snapshot)
+      }
+      const bindLocale = child => child.effect(() => {
+        refreshLocale()
+        const stop = child.get('locale')?.subscribe?.(refreshLocale)
+        return () => { stop?.(); refreshLocale() }
+      }, 'cost-meter: DSH locale')
+      // Native bootstrap may provide locale after this plugin; inject observes arrival/removal.
+      if (typeof ctx.inject === 'function') ctx.inject(['locale'], bindLocale)
+      else if (readLocale()) bindLocale(ctx)
+      ctx.effect(() => ctx.on('locale/change', refreshLocale), 'cost-meter: locale change')
+      window.addEventListener?.('languagechange', refreshLocale)
+      ctx.effect(() => () => window.removeEventListener?.('languagechange', refreshLocale), 'cost-meter: browser locale')
+      const onVisible = () => { if (document.visibilityState === 'visible') void reload() }
+      document.addEventListener('visibilitychange', onVisible)
+      ctx.effect(() => () => { document.removeEventListener('visibilitychange', onVisible) }, 'cost-meter: visibility reload')
+
+      const receive = async (promise, errorKey = 'rpcSyncFailed', valueMessage = false) => {
+        const result = await promise
+        if (result === null || typeof result !== 'object' || result.ok !== true) throw new Error(result?.error?.message ?? (valueMessage ? result?.value?.message : undefined) ?? rpcT()(errorKey))
+        if (result.value.state !== undefined) store.set({ status: 'ready', error: null, state: result.value.state })
+        return result.value
+      }
+      const pages = {}
+      const loadPage = name => {
+        if (!pages[name]) {
+          const task = loadWithDeadline(() => require.async('./client.' + name + '.js'), rpcT()('pageLoadTimeout'))
+            .then(module => module.mount(ctx, store, resolveLocale, { formatMoneyUsd, displayCostOf, formatTokens, useRenderedDocuments: true, updateConfig: patch => api.updateConfig(patch) }))
+            .catch(error => { if (pages[name] === task) delete pages[name]; throw error })
+          pages[name] = task
+        }
+        return pages[name]
+      }
+      const api = {
+        loadBillingStorage: () => loadPage('billing-storage'),
+        getQuotaSourceRecovery: () => call('getQuotaSourceRecovery', []),
+        billingStorage: async options => call('billingStorage', [billingStorageOptionsCodec.parse(options)]),
+        loadSettingsOverview: () => loadPage('settings-overview'),
+        loadStatistics: () => loadPage('statistics'),
+        loadOpenRouter: () => loadPage('openrouter'),
+        loadCommandCode: () => loadPage('commandcode'),
+        // The lazy chunk mounts its own auth descriptor; call only after that page is loaded.
+        superGrokAuth: request => loadPage('supergrok-auth').then(() => call('superGrokAuth', [request])),
+        loadCommunity: () => loadPage('community'),
+        loadPricing: () => loadPage('pricing'),
+        observeSidebarDocument(node) {
+          if (node?.ownerDocument && require.async) {
+            const doc = node.ownerDocument
+            void loadPage('sidebar-order').then(page => page.observeDocument?.(doc)).catch(() => {})
+          }
+        },
+        loadDisplay: () => Promise.all([loadPage('display'), loadPage('sidebar-order')]).then(([view]) => view),
+        loadCodex: () => loadPage('codex'),
+        reload,
+        updateConfig: async patch => {
+          const { activeLocale: _local, ...savedPatch } = patch
+          // 使保存前发出的旧查询失效，避免套餐开关或工作区回退。
+          configRevision++; savingConfig++
+          // All mounted entries share this queue; a slow earlier save cannot undo a later one.
+          const write = configWrites.catch(() => {}).then(async () => {
+            const state = await call('updateConfig', [savedPatch])
+            store.set({ status: 'ready', error: null, state })
+            if (patch.planBilling) setTimeout(() => { void reload() }, 1500)
+            return state
+          })
+          configWrites = write
+          try { return await write } finally { savingConfig--; configRevision++ }
+        },
+        fetchPrices: async () => receive(costMeter.fetchPrices()),
+        // 交回自动同步(OpenRouter 手改价):成功即刷新本地快照,失败抛出带原因的错误。
+        releasePriceLock: async id => {
+          const result = await receive(costMeter.releasePriceLock(id), 'rpcSyncFailed', true)
+          if (!result.ok) throw new Error(result.message)
+          return result
+        },
+        resetHistory: async () => {
+          const state = await call('resetHistory')
+          store.set({ status: 'ready', error: null, state })
+          return state
+        },
+        // Codex 订阅兼容(契约 D/E):并入/忽略 Codex 历史用量,宿主返回完整 state。
+        applyCodexCompatHistory: async () => refreshState(await call('applyCodexCompatHistory')),
+        dismissCodexCompat: async () => refreshState(await call('dismissCodexCompat')),
+        // 导入安装前历史(issue #27):返回 { ok, message, state? },成功时刷新本地快照。
+        importLegacyHistory: async () => {
+          const result = await costMeter.importLegacyHistory()
+          if (result === null || typeof result !== 'object' || result.ok !== true) {
+            throw new Error(result?.error?.message ?? result?.value?.message ?? rpcT()('legacyImportFailed', { message: 'RPC failed' }))
+          }
+          if (result.value.state !== undefined) store.set({ status: 'ready', error: null, state: result.value.state })
+          return result.value
+        },
+        // 按需拉取某天会话明细(issue #22),返回当日完整记录。
+        getDaySessions: async date => call('getDaySessions', [date]),
+        // 跨全部日期的会话排行(issue #22 不分日期视角):支持费用/时间升降序与实时顺序。
+        getSessionCost: async id => call('getSessionCost', [id]),
+        getTurnCost: async (id, start, end) => call('getTurnCost', [id, start, end, store.getSnapshot().state?.config?.currency]),
+        getTopSessions: async (limit, sort, dir) => call('getTopSessions', [limit, sort, dir]),
+        refreshBalance: async () => receive(costMeter.refreshBalance(), 'rpcBalanceFailed'),
+        refreshGoQuota: async () => receive(costMeter.refreshGoQuota()),
+        refreshGatewayQuota: async (sourceId = null) => {
+          if (loadingAgy) await loadingAgy
+          if (loadingSubs) await loadingSubs
+          if (sourceId != null) {
+            const local = desktopSubs?.refresh(sourceId) ?? desktopAgy?.refresh(sourceId)
+            if (local) return local
+            const result = await receive(costMeter.refreshGatewayQuota(sourceId))
+            if (!result.ok) {
+              if (loadingAgy) await loadingAgy
+              if (loadingSubs) await loadingSubs
+              return desktopSubs?.refresh(sourceId) ?? desktopAgy?.refresh(sourceId) ?? result
+            }
+            return result
+          }
+          const tasks = []
+          const subsTask = desktopSubs?.refresh(null)
+          if (subsTask) tasks.push(subsTask)
+          const agyTask = desktopAgy?.refresh(null)
+          if (agyTask) tasks.push(agyTask)
+          const sources = store.getSnapshot().state?.config?.gatewayQuotas?.sources ?? []
+          if (sources.some(row => row.type !== 'subscriptions')) {
+            tasks.push(receive(costMeter.refreshGatewayQuota()))
+          }
+          if (tasks.length === 0) return receive(costMeter.refreshGatewayQuota())
+          const results = await Promise.all(tasks)
+          return results.find(r => r && !r.ok) ?? results[0]
+        },
+        refreshCustomBalance: async (index = null) => receive(index == null ? costMeter.refreshCustomBalance() : costMeter.refreshCustomBalance(index)),
+        // 「立即登录」:用已保存的账号密码登录一次内置站点,写回会话后强刷该条目。
+        loginCustomBalance: async (index = null) => receive(index == null ? costMeter.loginCustomBalance() : costMeter.loginCustomBalance(index)),
+        refreshCodingPlan: async provider => {
+          const trae = provider.split('@')[0] === 'trae'
+          if (trae) {
+            const local = desktopTrae?.refresh()
+            if (local) return local
+          }
+          const result = await receive(costMeter.refreshCodingPlan(provider))
+          if (!trae || !result.state?.codingPlans?.trae?.browserFallback) return result
+          await loadingTrae
+          return desktopTrae?.refresh() ?? result
+        },
+        loginCodingPlan: async provider => receive(costMeter.loginCodingPlan(provider)),
+        // OpenDesign 设备码授权:一次点击 = 开授权页 + 轮询 + 写凭据库 + 立刻刷新额度。
+        loginOpenDesign: async () => receive(costMeter.loginOpenDesign()),
+        // 密钥写入/清除(v1.6.8):值只沿此通道单向送入 DSH 凭据库,服务端永不回传明文。
+        setCredential: async (target, value) => receive(costMeter.setCredential(target, value), 'rpcSyncFailed', true),
+        clearCredential: async target => receive(costMeter.clearCredential(target), 'rpcSyncFailed', true),
+      }
+
+      const loadModelPrices = event => {
+        if (event.target?.closest?.('[data-slot="conversation.input.model"]')) void api.loadOpenRouter().catch(() => {})
+      }
+      for (const event of ['pointerover', 'focusin']) ctx.effect(() => {
+        document.addEventListener(event, loadModelPrices)
+        return () => document.removeEventListener(event, loadModelPrices)
+      })
+      void reload()
+
+      const slots = ctx.get('slots')
+      if (slots === undefined) return
+      const contextPrices = name => {
+        if (typeof slots.entries === 'function' && slots.entries(name).some(entry => entry.locale === 'dsh-context')) void api.loadStatistics().catch(() => {})
+      }
+      ctx.on('slots/changed', contextPrices)
+      ;['conversation.view', 'sidebar.right.pane.tab', 'conversation.input.overlay'].forEach(contextPrices)
+
+      const injected = () => ({ hooks: { cost: store }, api })
+      const providerCard = 'settings.models.provider-card'
+      function CommandCodeModelCard(props) {
+        const [open, setOpen] = useState(false)
+        const state = props.useCost(s => s.state)
+        if (props.provider?.provider && props.provider.provider !== 'commandcode') return null
+        return el('details', { onToggle: e => setOpen(e.currentTarget.open) }, el('summary', null, 'CommandCode'),
+          open && state && el(BillingStatistics, { state, api, load: api.loadCommandCode }))
+      }
+      slots.inject('plugins.bundle.config', () => slots.register({
+        name: 'plugins.bundle.config', key: 'dsh-cost-meter', inject: injected,
+      }, CostSection))
+      // 标题栏费用明细入口;输入区下方入口由会话费用行(DockLine)自身承载,整行可点击,不重复注册。
+      slots.inject('conversation.session.header.actions', () => slots.register({ name: 'conversation.session.header.actions', id: 'cost-meter-statistics', order: 1, inject: injected }, SessionStatisticsButton))
+      // 通用插槽注册去重:共享「失效旧注册→bump gen→注入→生成期护栏→记录 dispose→卸载清理」逻辑。
+      const slotActive = () => ({ gen: 0, dispose: null })
+      const registerSlot = (active, slotName, options, component, enabled = true) => {
+        if (active.dispose !== null) { active.dispose(); active.dispose = null }
+        active.gen += 1
+        const gen = active.gen
+        if (!enabled) return
+        slots.inject(slotName, () => {
+          if (active.gen !== gen) return
+          const dispose = typeof options === 'function' ? options() : slots.register(options, component)
+          if (active.gen !== gen) { dispose(); return }
+          active.dispose = dispose
+          return () => { if (active.dispose === dispose) active.dispose = null; dispose() }
+        })
+      }
+
+      // Keep saved dock/header/off choices while sharing the clickable cost entry.
+      const sessionActive = slotActive()
+      const turnActive = slotActive(), turnActions = slotActive()
+      const registerSession = position => {
+        const name = position === 'header' ? 'conversation.session.header.actions' : 'conversation.composer.dock'
+        registerSlot(sessionActive, name, { name, id: 'cost-meter', order: position === 'header' ? -5 : 5,
+          inject: () => ({ ...injected(), entryPosition: position }) }, DockLine, position !== 'off')
+      }
+      const footerActive = slotActive()
+      const registerFooter = enabled => {
+        registerSlot(footerActive, 'sidebar.footer.action', { name: 'sidebar.footer.action', id: 'cost-meter', order: 0, inject: injected }, SidebarFooterSlot, enabled)
+      }
+      const cornerActive = slotActive()
+      const registerCorner = enabled => {
+        registerSlot(cornerActive, 'conversation.composer.dock', { name: 'conversation.composer.dock', id: 'cost-meter-corner', order: 9, inject: injected }, CornerChips, enabled)
+      }
+      // 输入框上方额度横条(conversation.input.dock 渲染于输入卡片上方):静态注册,
+      // 组件内部按 quotaStrip.enabled 门控,无可用数据时整条隐藏。
+      slots.inject('conversation.input.dock', () => {
+        const dispose = slots.register(
+          { name: 'conversation.input.dock', id: 'cost-meter-qstrip', order: 100, inject: injected },
+          QuotaStrip,
+        )
+        return dispose
+      })
+      // Display introductions share one optional entry. Billing/safety notices below stay independent.
+      slots.inject('sidebar.footer.action', () => slots.register(
+        { name: 'sidebar.footer.action', id: 'cost-meter-display-onboarding', order: 1, inject: injected }, DisplayOnboarding))
+      // Codex 订阅兼容一次性提示(契约 E):常驻 sidebar.footer.action,组件内部按
+      // state.codexCompat.promptDue 门控;旧宿主无该键,组件始终渲染空,也不加载 chunk。
+      slots.inject('sidebar.footer.action', () => slots.register(
+        { name: 'sidebar.footer.action', id: 'cost-meter-codex-compat', order: 1, inject: injected }, CodexCompatPromptSlot))
+
+      // 峰/谷切换前弹窗提醒:全局 fixed 浮层(fixed 定位与宿主位置无关),挂在常驻的
+      // sidebar.footer.action 插槽——conversation.composer.dock 仅在有活跃会话的页面渲染,
+      // 挂那里会导致 hero/设置页不弹提醒、预览按钮失效(issue:预览点了没反应)。
+      // 组件内部再按配置门控(peakAlertEnabled + peakEnabled);开关变化时重挂/卸载。
+      const peakAlertActive = slotActive()
+      const registerPeakAlert = enabled => {
+        registerSlot(peakAlertActive, 'sidebar.footer.action', () => slots.register({ name: 'sidebar.footer.action', id: 'cost-meter-peak-alert', order: 0, inject: injected }, PeakAlert), null, enabled)
+      }
+      // 预览 API 在 activate 顶层注册(不依赖任何插槽挂载):设置页按钮与控制台均经
+      // 此入口派发事件;弹窗宿主组件挂载时置 __cmPeakAlertLive,未挂载时给出可诊断提示。
+      window.cmPeakAlertPreview = kind => {
+        if (window.__cmPeakAlertLive !== true) {
+          // eslint-disable-next-line no-console
+          console.warn('[dsh-cost-meter] 弹窗组件未挂载:需启用峰谷计价并重启 dsh web 后再预览。')
+          return
+        }
+        window.dispatchEvent(new CustomEvent(PEAK_ALERT_PREVIEW_EVENT, { detail: { kind: kind === 'offpeak' ? 'offpeak' : 'peak' } }))
+      }
+
+      // 设置页「费用/Cost」分节:语言变化时撤销旧注册并重建,让侧边栏标签同步。
+      const sectionActive = slotActive()
+      const registerSection = locale => {
+        registerSlot(sectionActive, 'settings.section', { name: 'settings.section', id: 'cost-meter', order: 30, label: locale === 'en' ? MESSAGES.en.sectionLabel : MESSAGES.zh.sectionLabel, inject: injected }, SETTINGS_DISPLAY_ONLY ? CostOverview : CostSection, true)
+      }
+      // Token 用量统计「通用设置」行(position = general 时,注入宿主通用设置页的 settings.general.item 插槽)。
+      const generalUsageActive = slotActive()
+      const registerGeneralUsage = enabled => {
+        registerSlot(generalUsageActive, 'settings.general.item', { name: 'settings.general.item', id: 'cost-meter-usage', order: 30, inject: injected }, UsagePanel, enabled)
+      }
+      // Token 用量统计「独立分节」(position = section 时,像「费用」一样拥有自己的设置导航项)。
+      const usageSectionActive = slotActive()
+      const registerUsageSection = (enabled, locale) => {
+        registerSlot(usageSectionActive, 'settings.section', { name: 'settings.section', id: 'cost-meter-usage', order: 31, label: locale === 'en' ? MESSAGES.en.usageSectionLabel : MESSAGES.zh.usageSectionLabel, inject: injected }, UsagePanel, enabled)
+      }
+      const commandCodeCard = slotActive()
+      let lastCommandCodeNs
+      let lastPosition = null
+      let lastTurn = false, lastTurnActions = false
+      let lastFooter = null
+      let lastCorner = null
+      let lastSectionLocale = null
+      let lastUsagePosition = null
+      let lastPeakAlert = null
+      const sync = () => {
+        const state = store.getSnapshot().state
+        if (state?.config?.sessionListCosts) void loadPage('session-list').catch(() => {})
+        const position = state?.config?.position ?? 'dock'
+        const showTurn = !!state && state.config?.hideTurnCost !== true
+        const showToday = state?.config?.sidebar !== false && state?.config?.hideTodayCost !== true
+        const balanceDisplay = state?.config?.balance?.display ?? 'both'
+        const showBalance = (balanceDisplay === 'sidebar' || balanceDisplay === 'both') && state?.config?.hideOfficialBalance !== true
+        const side = entry => entry?.enabled === true && ['sidebar', 'both'].includes(entry.display)
+        const footer = showToday || showBalance || state?.config?.localSavings?.enabled === true || state?.config?.codexQuotaEnabled === true || state?.config?.sidebarModels?.enabled === true
+          || (state?.config?.budget?.enabled === true && state?.config?.hideBudget !== true)
+          || (state?.config?.goQuota?.enabled === true && ['sidebar', 'both'].includes(state.config.goQuota.display))
+          || (state?.config?.peakEnabled === true && state.config.peakNotice !== false)
+          || Object.values(state?.config?.codingPlans ?? {}).some(side)
+          || (state?.config?.gatewayQuotas?.sources ?? []).some(side)
+          || visibleCustomEntries(state, state?.config).length > 0
+        if (state?.config?.followSkinTransparency) void loadPage('display').catch(() => {})
+        if (footer && require.async) void loadPage('sidebar-order').catch(() => {})
+        const cornerEnabled = state?.config?.corner?.enabled === true || state?.config?.sidebarModels?.dock === true
+        const sectionLocale = resolveLocale(state?.config || { activeLocale: store.getSnapshot().locale })
+        const usagePosition = state?.config?.usage?.position ?? 'cost'
+        const settingsNs = state?.commandCodeSettingsNs || 'cost-meter'
+        if (settingsNs !== lastCommandCodeNs) {
+          lastCommandCodeNs = settingsNs
+          registerSlot(commandCodeCard, providerCard, { name: providerCard, key: settingsNs, inject: injected }, CommandCodeModelCard)
+        }
+        if (position !== lastPosition) {
+          lastPosition = position
+          registerSession(position)
+        }
+        const showActions = showTurn && state.config.turnCostPlacement === 'actions'
+        if (showActions !== lastTurnActions) {
+          lastTurnActions = showActions
+          const name = 'conversation.chat.assistant-actions'
+          registerSlot(turnActions, name, { name, id: 'cost-meter-turn-action', order: 100 }, TurnCostActionAnchor, showActions)
+        }
+        if (showTurn !== lastTurn) {
+          lastTurn = showTurn
+          registerSlot(turnActive, 'conversation.chat.turnTail', { name: 'conversation.chat.turnTail', id: 'cost-meter-turn', order: 10, select: e => e, inject: injected }, TurnCost, showTurn)
+        }
+        if (footer !== lastFooter) {
+          lastFooter = footer
+          registerFooter(footer)
+        }
+        if (cornerEnabled !== lastCorner) {
+          lastCorner = cornerEnabled
+          registerCorner(cornerEnabled)
+        }
+        // 峰谷计价启用即常驻挂载(提醒开关关闭时也保留组件,供设置页预览弹窗)。
+        const peakAlertOn = state?.config?.peakEnabled === true
+        if (peakAlertOn !== lastPeakAlert) {
+          lastPeakAlert = peakAlertOn
+          registerPeakAlert(peakAlertOn)
+        }
+        const localeChanged = sectionLocale !== lastSectionLocale
+        if (localeChanged) {
+          lastSectionLocale = sectionLocale
+          registerSection(sectionLocale)
+        }
+        if (usagePosition !== lastUsagePosition) {
+          lastUsagePosition = usagePosition
+          if (USAGE_POSITION_SWITCHABLE) {
+            registerGeneralUsage(usagePosition === 'general')
+            registerUsageSection(usagePosition === 'section', sectionLocale)
+          }
+        } else if (USAGE_POSITION_SWITCHABLE && usagePosition === 'section' && localeChanged) {
+          registerUsageSection(true, sectionLocale)
+        }
+      }
+      sync()
+      const stopSync = store.subscribe(sync)
+
+      ctx.effect(() => () => { stopSync() }, 'cost-meter: slot sync')
+      return stopSync
+    }
+
+    exports.apply = apply
+    exports.inject = inject
+    return module.exports
+  },
+})

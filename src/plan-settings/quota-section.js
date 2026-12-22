@@ -1,0 +1,178 @@
+    function GoConnection({ state, draft, setDraft }) {
+      const settings = draft?.goQuota ?? state.config.goQuota
+      const quota = state.goQuota ?? {}
+      const en = resolveLocale(state.config) === 'en'
+      const group = state.config.queryAccounts?.goQuota
+      const account = group?.accounts?.find(row => row.id === group.selected)?.label || quota.accountLabel || (en ? 'Default account' : '默认账号')
+      const source = ({
+        auto: en ? 'OpenCode CLI login' : 'OpenCode CLI 登录凭据',
+        env: en ? 'Host environment variable' : '宿主环境变量',
+        legacy: en ? 'Legacy configuration' : '旧配置',
+      })[quota.keySource] || (en ? 'DSH credential store' : 'DSH 凭据库')
+      return el('fieldset', { className: 'cm-field' },
+        el('legend', null, en ? 'OpenCode Go connection' : 'OpenCode Go 连接'),
+        el('label', { className: 'cm-check' },
+          el('input', { type: 'checkbox', checked: settings?.useCliLogin === true, disabled: !draft,
+            onChange: event => setDraft({ ...draft, goQuota: { ...settings, useCliLogin: event.target.checked } }) }),
+          en ? 'Allow OpenCode CLI login data' : '允许使用 OpenCode CLI 登录信息'),
+        el('p', { className: 'cm-note' }, en
+          ? 'When quota checks are on and the default account has no DSH or environment key, read OPENCODE_AUTH_CONTENT or auth.json and send the Go key to opencode.ai for quota checks.'
+          : '开启额度查询后，如果默认账号没有宿主凭据或环境变量密钥，插件会读取 OPENCODE_AUTH_CONTENT 或 auth.json，使用其中的 Go 密钥向 opencode.ai 查询额度。'),
+        el('p', null, account, ' · ', quota.keyConfigured ? [source, quota.keyRef].filter(Boolean).join(' · ') : en ? 'No credential found' : '未找到凭据'),
+        el('p', null, quota.lastSuccessAt
+          ? (en ? 'Last successful quota check: ' : '上次成功查询额度：') + new Date(quota.lastSuccessAt).toLocaleString()
+          : en ? 'Quota credential has not been verified.' : '额度凭据尚未验证。'),
+        el('p', null, quota.routeConfigured
+          ? en ? 'Go model profile detected. Test inference in Models.' : '已找到 Go 模型配置，可在「模型」中测试调用。'
+          : en ? 'To use Go models, add a Go provider in DSH Models and select a model.' : '要调用 Go 模型，请在 DSH「模型」中添加 Go 提供商并选择模型。'),
+        el('p', null, en ? 'Create a personal API key in OpenCode Console → Account, then copy it to the host credential field below. ' : '在 OpenCode Console 的 Account 页面创建个人 API Key，复制到下方凭据栏后保存在 DSH 宿主。'),
+        el('a', { href: 'https://opencode.ai/docs/console/harnesses/#get-an-api-key', target: '_blank', rel: 'noopener noreferrer' }, en ? 'OpenCode setup guide' : 'OpenCode 官方配置说明'),
+        el('p', { className: 'cm-note' }, en ? 'Accounts here select which quota to query. Configure inference accounts in your model provider.' : '这里的账号用于查询额度。模型调用使用的账号在模型提供商中设置。'),
+        el('p', { className: 'cm-note' }, en ? 'When Extra Usage is enabled, Console can charge credits after a limit is reached. DSH token usage does not report that per-request charge. Check Console for actual charges.' : '开启 Extra Usage 后，达到限额的请求可扣除 Console 余额。DSH 提供的 Token 用量没有这笔扣费明细，实际支出请查看 Console。'))
+    }
+    /** 额度区总装:四类来源归一成同一串卡片,已启用的排前面(顺序纯由 enabled 派生,不落盘)。 */
+    function QuotasSection(props) {
+      const { state, api, t, draft, setDraft } = props
+      const config = state.config
+      const base = draft ?? config
+      const plans = base.codingPlans ?? {}
+      const sources = base.gatewayQuotas?.sources ?? []
+      const entries = draft?.customBalances ?? config.customBalances ?? []
+      const [removed, setRemoved] = useState(null)
+      // 多配置形态(v1.7.0,issue #79):entries 为运行期真源;旧单配置 customBalance
+      // 由 parseConfig/sanitizeConfig 迁移包装为 entries(编辑写回也走数组,单条键
+      // 由服务端镜像),旧宿主快照自动兼容。
+      const setEntries = (next, showSidebar = false) => {
+        if (draft === null) return
+        setDraft({ ...draft, ...(showSidebar ? { hideCustomBalance: false } : {}), customBalances: next, ...(next.length === 0 ? { customBalance: { ...(config.customBalance ?? {}), enabled: false, request: { url: '', headers: {} } } } : {}) })
+      }
+      const identities = useRef({ next: 0, keys: [] }).current
+      while (identities.keys.length < entries.length) identities.keys.push(identities.next++)
+      identities.keys.length = entries.length
+      const removeEntry = index => {
+        if (!draft) return
+        setRemoved({ kind: 'custom', source: entries[index], index })
+        identities.keys.splice(index, 1)
+        setEntries(entries.filter((_, i) => i !== index))
+      }
+      const setSources = next => setDraft({ ...draft, gatewayQuotas: { ...(base.gatewayQuotas ?? {}), sources: next } })
+      const removeGateway = index => {
+        if (!draft) return
+        setRemoved({ kind: 'gateway', source: sources[index], index })
+        setSources(sources.filter((_, i) => i !== index))
+      }
+      const restore = (kind, source, index) => {
+        if (!draft) return
+        const gateway = kind === 'gateway', list = gateway ? sources : entries
+        if (list.length >= (gateway ? 4 : 8) || gateway && list.some(row => row.id === source.id)) return
+        const position = Number.isSafeInteger(index) ? Math.min(index, list.length) : list.length
+        const next = [...list.slice(0, position), source, ...list.slice(position)]
+        if (gateway) setSources(next)
+        else { identities.keys.splice(position, 0, identities.next++); setEntries(next) }
+        setRemoved(null)
+      }
+      const setEntry = (index, patch, showSidebar) => setEntries(entries.map((e, i) => i === index ? { ...e, ...patch } : e), showSidebar)
+      const addEntry = (adapter = 'custom') => {
+        if (entries.length >= 8) return
+        if (adapter === 'openai-credits') {
+          if (entries.some(entry => entry.adapter === adapter)) return
+          setEntries([...entries, { adapter, enabled: false, label: 'OpenAI API 赠送额度（预估）', labelEn: 'OpenAI API credits (estimate)',
+            grantAmount: 0, grantStart: '', grantExpiry: '', display: 'both', unit: 'USD', refreshMinutes: 15,
+            dashboardUrl: 'https://platform.openai.com/settings/organization/billing/credit-grants',
+            request: { url: 'https://api.openai.com/v1/organization/costs', method: 'GET', headers: {} }, extract: {} }])
+          return
+        }
+        if (adapter === 'workbuddy2api') {
+          setEntries([...entries, { enabled: false, label: 'WorkBuddy2API 积分', labelEn: 'WorkBuddy2API credits', display: 'both', unit: 'CREDITS', refreshMinutes: 15,
+            request: { url: 'http://127.0.0.1:8790/api/credits/expiry?package_limit=1', method: 'GET', headers: { 'X-Admin-Token': '{{WORKBUDDY2API_ADMIN_TOKEN}}' } },
+            extract: { remaining: 'summary.available_remaining' }, allowedHosts: ['127.0.0.1:8790'], allowInsecureHttp: false }])
+          return
+        }
+        setEntries([...entries, {
+          ...(adapter !== 'custom' ? { adapter } : {}),
+          enabled: false,
+          label: adapter === 'tokenrhythm' ? 'Token Rhythm' : adapter === 'aliyun' ? '千问 / 阿里云' : '',
+          labelEn: adapter === 'tokenrhythm' ? 'Token Rhythm' : adapter === 'aliyun' ? 'Qianwen / Alibaba Cloud' : '',
+          display: 'both',
+          unit: adapter !== 'custom' ? 'CNY' : 'USD',
+          refreshMinutes: 15,
+          request: { url: adapter === 'tokenrhythm' ? 'https://tokenrhythm.studio/api/wallet/summary' : adapter === 'aliyun' ? 'https://business.aliyuncs.com/' : '', method: adapter === 'aliyun' ? 'POST' : 'GET', headers: {} },
+          extract: {},
+          allowedHosts: [],
+        }])
+      }
+      const addGateway = (type = 'cliproxyapi') => {
+        if (sources.length >= 4 || draft === null) return
+        const agyLink = type === 'agy-link', agyAcp = type === 'antigravity-acp', subs = type === 'subscriptions', manager = type === 'antigravity-manager', magpie = type === 'magpie', superGrok = type === 'supergrok'
+        const label = superGrok ? 'SuperGrok' : subs ? 'dsh-plugin-subscriptions' : agyAcp ? 'Antigravity ACP' : agyLink ? 'Antigravity' : manager ? 'Antigravity-Manager' : magpie ? 'Magpie' : 'CLIProxyAPI'
+        const baseURL = agyLink || agyAcp || subs || superGrok ? '' : manager ? 'http://127.0.0.1:8045' : magpie ? '' : 'http://127.0.0.1:8317'
+        setDraft({
+          ...draft,
+          gatewayQuotas: {
+            ...(draft.gatewayQuotas ?? config.gatewayQuotas ?? {}),
+            sources: [...sources, { id: superGrok ? 'supergrok' : subs ? 'subscriptions' : agyAcp ? 'antigravity-acp' : agyLink ? 'agy-link' : 'gateway-' + Date.now().toString(36), type, label, baseURL, enabled: agyLink || agyAcp || subs || superGrok, display: 'both', refreshMinutes: 15, includeProviders: superGrok ? ['xai'] : subs ? ['codex', 'claude', 'antigravity', 'xai'] : manager || agyLink || agyAcp ? ['antigravity'] : magpie ? [] : GATEWAY_PROVIDERS, allowedHosts: [], allowInsecureHttp: false }],
+          },
+        })
+      }
+      const locale = resolveLocale(config)
+      const items = [
+        ...sources.map((source, index) => ({ kind: 'gateway', key: 'gw-' + source.id, index, config: source,
+          name: source.label || source.id || t('gatewayQuotaTitle') })),
+        { kind: 'go', key: 'go', config: base.goQuota, name: t('goQuotaTitle') },
+        ...CODING_PLAN_ROWS.map(({ id, labelKey }) => ({ kind: 'plan', key: 'plan-' + id, planId: id, labelKey,
+          config: plans[id], name: t(labelKey) })),
+        ...entries.map((entry, index) => ({ kind: 'custom', key: 'cb-' + identities.keys[index], index, config: entry,
+          name: '#' + (index + 1) + ' · ' + (resolveCustomBalanceLabel(entry, locale) || t('customBalanceTitle')) })),
+      ].map(item => ({ ...item, enabled: item.kind === 'go' ? item.config?.enabled !== false : item.config?.enabled === true }))
+      const setHidden = (item, settingsHidden) => {
+        if (!draft) return
+        const next = { ...item.config, settingsHidden }
+        if (item.kind === 'go') setDraft({ ...draft, goQuota: next })
+        else if (item.kind === 'plan') setDraft({ ...draft, codingPlans: { ...plans, [item.planId]: next } })
+        else if (item.kind === 'gateway') setSources(sources.map((source, i) => i === item.index ? next : source))
+        else setEntry(item.index, { settingsHidden })
+      }
+      const hidden = items.filter(item => item.config?.settingsHidden)
+      const cardOf = item => {
+        const shared = { key: item.key, state, api, t, draft, setDraft, onHide: draft ? () => setHidden(item, true) : undefined }
+        if (item.kind === 'plan') return el(QuotaSettingsCard, { ...shared, planId: item.planId, labelKey: item.labelKey, targeted: item.planId === props.targetPlan })
+        if (item.kind === 'go') return el(GoQuotaCard, { ...shared, connection: el(GoConnection, { state, draft, setDraft }), accountRows: state.goQuota?.accountQuotas?.map(row => el(AccountQuotaRow, { key: row.accountId, row, planId: 'go', api, t, config })) })
+        if (item.kind === 'gateway') return el(QuotaSettingsCard, { ...shared, mode: 'gateway', index: item.index, onRemove: () => removeGateway(item.index) })
+        return el(CustomBalanceEntryPanel, { ...shared, entry: entries[item.index], index: item.index, canRemove: true,
+          sidebarHidden: base.hideCustomBalance, onPatch: (patch, showSidebar) => setEntry(item.index, patch, showSidebar),
+          onRemove: () => removeEntry(item.index),
+        })
+      }
+      return el('div', null,
+        el('div', { className: 'cm-budget-head' }, el('p', { className: 'cm-note' }, t('quotaSectionNote')),
+          el('button', { type: 'button', className: 'cm-btn small', onClick: props.openDisplay }, t('quotaOpenDisplay'))),
+        el('label', { className: 'cm-check', title: t('translateGatewayQuotaLabelsHint') },
+          el('input', { type: 'checkbox', checked: base.translateGatewayQuotaLabels !== false,
+            onChange: event => setDraft({ ...base, translateGatewayQuotaLabels: event.target.checked }) }),
+          t('translateGatewayQuotaLabels')),
+        el(QuotaSettingsCard, { mode: 'recovery', api, sources, entries, removed, restore, locale: resolveLocale(config) }),
+        el('div', { className: 'cm-quota-list' }, sortQuotaCards(items.filter(item => !item.config?.settingsHidden)).map(cardOf)),
+        el('div', { className: 'cm-buttons' },
+          el('button', { className: 'cm-btn small', onClick: () => addGateway(), disabled: sources.length >= 4 }, t('gatewaySourceAdd')),
+          el('button', { className: 'cm-btn small', onClick: () => addGateway('antigravity-manager'), disabled: sources.length >= 4 }, t('managerQuotaAdd')),
+          el('button', { className: 'cm-btn small', onClick: () => addGateway('magpie'), disabled: sources.length >= 4 || sources.some(source => source.type === 'magpie') }, resolveLocale(config) === 'en' ? 'Add Magpie gateway' : '添加 Magpie 网关'),
+          el('button', { className: 'cm-btn small', onClick: () => addGateway('agy-link'), disabled: sources.length >= 4 || sources.some(source => source.type === 'agy-link') }, t('agyLinkQuotaAdd')),
+          el('button', { type: 'button', className: 'cm-btn small', onClick: () => addGateway('antigravity-acp'), disabled: sources.length >= 4 || sources.some(source => source.type === 'antigravity-acp') }, t('antigravityAcpQuotaAdd')),
+          el('button', { className: 'cm-btn small', onClick: () => addGateway('subscriptions'), disabled: sources.length >= 4 || sources.some(source => source.type === 'subscriptions') }, t('subscriptionsQuotaAdd')),
+          el('button', { type: 'button', className: 'cm-btn small', onClick: () => addGateway('supergrok'), disabled: sources.length >= 4 || sources.some(source => source.type === 'supergrok') }, resolveLocale(config) === 'en' ? 'Add native SuperGrok' : '添加原生 SuperGrok'),
+          el('button', { className: 'cm-btn small', disabled: entries.length >= 8,
+            onClick: () => setEntries([...entries, { adapter: 'manual-quota', enabled: false, label: '手动套餐账号', labelEn: 'Manual plan account', display: 'both', unit: 'CREDITS', refreshMinutes: 15,
+              request: { url: '', method: 'GET', headers: {} }, extract: {} }]) }, resolveLocale(config) === 'en' ? 'Add any plan account manually' : '添加任意套餐账号（手动记录）'),
+          el('button', { className: 'cm-btn small', onClick: () => addEntry(), disabled: entries.length >= 8 }, t('customBalanceAdd')),
+          el('button', { className: 'cm-btn small', onClick: () => addEntry('aliyun'), disabled: entries.length >= 8 }, t('aliyunBalanceAdd')),
+          el('button', { className: 'cm-btn small', onClick: () => addEntry('tokenrhythm'), disabled: entries.length >= 8 }, t('tokenRhythmBalanceAdd')),
+          el('button', { className: 'cm-btn small', onClick: () => addEntry('openai-credits'), disabled: entries.length >= 8 || entries.some(entry => entry.adapter === 'openai-credits') }, t('openAiCreditAdd')),
+          el(QuotaSettingsCard, { mode: 'add-fireworks', disabled: entries.length >= 8, onAdd: entry => setEntries([...entries, entry]) }),
+          el('button', { className: 'cm-btn small', onClick: () => addEntry('workbuddy2api'), disabled: entries.length >= 8 }, t('workBuddyBalanceAdd')),
+          el('p', { className: 'cm-note' }, t('workBuddyBalanceNote'))),
+        hidden.length > 0 && el('details', { className: 'cm-quota-hidden' },
+          el('summary', null, t('quotaHiddenGroup') + ' (' + hidden.length + ')'),
+          hidden.map(item => el('div', { key: item.key, className: 'cm-budget-head' }, el('span', null, item.name),
+            el('button', { type: 'button', className: 'cm-btn small', disabled: !draft,
+              'aria-label': t('quotaShow') + ' · ' + item.name, onClick: () => setHidden(item, false) }, t('quotaShow'))))))
+    }

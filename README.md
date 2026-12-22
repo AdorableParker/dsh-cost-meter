@@ -1,0 +1,157 @@
+<h1 align="center">dsh-cost-meter</h1>
+
+<p align="center">Cost tracking and subscription quotas for DeepSeek Harness</p>
+
+<p align="center">
+  <a href="https://github.com/Han-1413141/dsh-cost-meter/releases/latest"><img src="https://img.shields.io/badge/version-1.9.120-4176E6?style=flat-square" alt="version"></a>
+  <a href="https://www.npmjs.com/package/dsh-cost-meter"><img src="https://img.shields.io/npm/dm/dsh-cost-meter?label=downloads&style=flat-square&color=4176E6" alt="npm monthly downloads"></a>
+  <a href="https://github.com/Han-1413141/dsh-cost-meter/stargazers"><img src="https://img.shields.io/github/stars/Han-1413141/dsh-cost-meter?label=stars&style=flat-square&color=D9A400" alt="GitHub stars"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT license"></a>
+  <a href="https://github.com/Han-1413141/dsh-cost-meter/actions/workflows/dshq.yml"><img src="https://github.com/Han-1413141/dsh-cost-meter/actions/workflows/dshq.yml/badge.svg?branch=master" alt="dshq" height="20"></a>
+</p>
+
+<p align="center"><b>English</b> | <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center"><a href="#installation">Install</a> · <a href="#feature-overview">Features</a> · <a href="#screenshots--walkthrough">Screenshots</a> · <a href="#documentation">Docs</a> · <a href="#community">Community</a></p>
+
+Track costs and tokens by conversation, model and call. View account balances, subscription quotas and budgets together, with separate API charges and Plan equivalents, multi-provider pricing, peak/off-peak alerts, and configurable sidebar and composer displays.
+
+<p align="center">
+  <img src="docs/promo.en.png" alt="Whale-themed project illustration" width="1280">
+  <br><sub>Project illustration</sub>
+</p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/conversation-dark.png">
+  <img src="docs/images/conversation-light.png" alt="Full conversation view with costs, subscription quotas and account balance" width="1280">
+</picture>
+
+<p align="center"><sub>Full conversation view in light or dark mode to match your theme. Screenshots use example data.</sub></p>
+
+## Installation
+
+If the enabled plugin shows “Not running” with a version warning, [update the affected profile](docs/install.en.md#repair-an-incompatible-installation). Desktop and Web have separate installations.
+
+The plugin requires **Node.js ≥ 20** and pnpm available to DSH. The plugin sets no DSH version restrictions. The tested 0.3 builds (0.3.0-alpha.1, 0.3.0-rc.1, 0.3.0-rc.2, 0.3.0-rc.3 and 0.3.0-rc.4) require Node.js `^24.22.3 || >=26.13.1`. See [host compatibility](docs/host-compatibility.md).
+
+```sh
+dsh plugin --profile web add dsh-cost-meter
+```
+
+Restart `dsh web` after installation or updates. **Desktop** uses its bundled CLI and the `desktop` profile; follow the [Desktop guide](docs/install-troubleshooting.md#desktop-安装与更新).
+
+<details>
+<summary>Windows installer / pinned version</summary>
+
+The PowerShell installer resolves the current stable npm release and defaults to the `web` profile. Use it if installing by name selects an older version:
+
+```powershell
+irm https://raw.githubusercontent.com/Han-1413141/dsh-cost-meter/v1.9.120/install.ps1 | iex
+```
+
+Install a pinned Git tag:
+
+```sh
+dsh plugin --profile web add github:Han-1413141/dsh-cost-meter#v1.9.120
+```
+
+See [installation and updates](docs/install.en.md) for uninstalling or installing without Git.
+
+</details>
+
+Current release **v1.9.120**: [release notes](docs/release-notes/v1.9.120.md) · [troubleshooting](docs/install-troubleshooting.md)
+
+[OpenCode Go setup](docs/opencode-go-credentials.md) · [CommandCode provider and accounts](docs/commandcode-provider.md)
+
+Under **Settings → Cost → Quotas**, enable **OpenKodo** and enter its API key or set `OPENKODO_API_KEY`. The quota card shows five-hour, seven-day and monthly usage, each with its own reset time. [OpenKodo API](https://openkodo.dev/docs/api#subscription-usage-for-quota-plugins)
+
+Enable **Ollama Cloud** under **Settings → Cost → Quotas** and enter your API key or set OLLAMA_API_KEY in the host environment. Current plans show monthly credits and purchased balances. Legacy plans show session and weekly limits. Select **Hide** on any channel card to move it into **Hidden quotas** at the bottom of the page. Restore it there at any time. Queries and sidebar placement keep their existing settings. [Ollama balance API](https://docs.ollama.com/api/balance)
+
+Add and enable a Magpie gateway on the same page to view quota windows and balances by provider and account.
+
+## Feature overview
+
+- **Conversation and call costs**: Cost entries in the composer, header and each turn. Inspect rates, tokens, recorded inputs and tool results, including parent/subagent cost attribution.
+- **Statistics and exports**: Filter by date, provider and model; inspect trends, rankings, cache hit rates and token heatmaps. Export one or all retained conversations, and view local-model API-equivalent costs separately.
+- **Quotas and balances**: Codex / ChatGPT, OpenCode Go, MiniMax, Claude, GLM, Kimi, Qianwen, MiMo, OpenDesign and other plans, plus CLIProxyAPI multi-account quotas and custom HTTP balance sources.
+- **Multi-provider pricing**: Automatic model matching, editable rates and multipliers, and peak/off-peak tiers. Sync DeepSeek official prices and the OpenRouter catalog; separate API charges from Plan equivalents.
+- **Budgets and pricing alerts**: Daily, monthly, cumulative or custom-date budgets. Peak/off-peak schedules and countdowns, with popup and system notifications before a change.
+- **Display and history**: Configure sidebar cards, composer entries, quota strips and turn costs. Chinese/English UI, dark themes and mobile layouts; historical imports, retention and storage controls.
+
+See [features and screenshots](docs/features.en.md) for entry points and [model and plan support](docs/model-and-plan-adaptation.en.md) for providers and credentials.
+
+## Screenshots & walkthrough
+
+### Main views
+
+| Cost trends and model ranking | Conversation cost distribution |
+|---|---|
+| [![Cost trends](docs/images/statistics.png)](docs/images/statistics.png) | [![Conversation treemap](docs/images/treemap.png)](docs/images/treemap.png) |
+
+| Subscription quotas and balances | Display settings and interactive preview |
+|---|---|
+| [![Quotas and balances](docs/images/quotas.png)](docs/images/quotas.png) | [![Display settings](docs/images/display.png)](docs/images/display.png) |
+
+Select an image for full resolution. [More views: call details, prices, history, dark themes and mobile](docs/features.en.md).
+
+### Sidebar layouts
+
+Switch layouts under **Settings → Cost → Display → Sidebar → Sidebar layout**. Each screenshot uses the same example balance, quota and usage.
+
+| Standard | Compact |
+|:---:|:---:|
+| <a href="docs/images/sidebar-standard-en.png"><img src="docs/images/sidebar-standard-en.png" width="200" alt="Standard sidebar with stacked quota rows"></a> | <a href="docs/images/sidebar-compact-en.png"><img src="docs/images/sidebar-compact-en.png" width="200" alt="Compact sidebar with two-column quota rows"></a> |
+
+| Simple | Combined card |
+|:---:|:---:|
+| <a href="docs/images/sidebar-simple-en.png"><img src="docs/images/sidebar-simple-en.png" width="200" alt="Simple sidebar with shorter rows"></a> | <a href="docs/images/sidebar-summary-en.png"><img src="docs/images/sidebar-summary-en.png" width="200" alt="Combined sidebar card with usage, balance and pricing period"></a> |
+
+### Icons layout
+
+The DeepSeek icon shows the balance and the current pricing period. Select it to open the details.
+
+| Off-peak | Peak | Open during peak |
+|:---:|:---:|:---:|
+| [![DeepSeek icon with a blue ring during off-peak hours](docs/images/sidebar-icons-deepseek-off-peak.png)](docs/images/sidebar-icons-deepseek-off-peak.png) | [![DeepSeek icon with an orange ring during peak hours](docs/images/sidebar-icons-deepseek-peak.png)](docs/images/sidebar-icons-deepseek-peak.png) | [![DeepSeek icon open, showing the balance and the next pricing change](docs/images/sidebar-icons-deepseek-open.png)](docs/images/sidebar-icons-deepseek-open.png) |
+
+Thanks to [@chanyuenpang](https://github.com/chanyuenpang) for proposing and implementing the Icons sidebar layout.
+
+## Documentation
+
+| Topic | Guides |
+|---|---|
+| Setup and use | [Install, update and uninstall](docs/install.en.md) · [Troubleshooting](docs/install-troubleshooting.md) · [Display settings](docs/display-settings.md) |
+| Statistics and billing | [Billing rules](docs/billing.en.md) · [Statistics and details](docs/billing-statistics.md#english) · [Models and plans](docs/model-and-plan-adaptation.en.md) · [Peak schedules](docs/provider-peak-schedules.md) |
+| Balances and quotas | [Credentials](docs/balance-credentials.md) · [Custom balances](docs/custom-balance-sources.en.md) · [Gateway quotas](docs/cliproxyapi-quota.md) · [SuperGrok](docs/supergrok-quota.md#english) · [Plan estimates](docs/token-plan-stats.md#english) |
+| History and storage | [Retention and cleanup](docs/pricing-history-storage.md) · [Repricing](docs/model-history-repricing.md) · [External usage](docs/external-usage.md) · [Ledger recovery](docs/ledger-lock-recovery.md#english) |
+| Development | [Architecture and development](docs/architecture.en.md) · [Contributing](CONTRIBUTING.md) · [Host compatibility](docs/host-compatibility.md) |
+| Releases | [Update history](docs/UPDATE-HISTORY.md) · [CHANGELOG](CHANGELOG.md) |
+
+## Community
+
+[Open an issue](https://github.com/Han-1413141/dsh-cost-meter/issues) with plugin and host versions, reproduction steps and relevant logs. The WeChat group is available for usage questions and feature discussions.
+
+<p align="center">
+  <a href="docs/community-wechat.png"><img src="docs/community-wechat.png" alt="WeChat community QR code" width="280"></a>
+</p>
+
+## Contributors
+
+Thanks to everyone who contributes reports, ideas, documentation and code.
+
+<a href="https://github.com/Han-1413141/dsh-cost-meter/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=Han-1413141/dsh-cost-meter" alt="Contributors">
+</a>
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=han-1413141%2Fdsh-cost-meter&type=timeline&legend=bottom-right">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=han-1413141/dsh-cost-meter&type=timeline&theme=dark&legend=bottom-right" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=han-1413141/dsh-cost-meter&type=timeline&legend=bottom-right" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=han-1413141/dsh-cost-meter&type=timeline&legend=bottom-right" />
+ </picture>
+</a>
+
+## License
+
+[MIT](LICENSE) © 2026 dsh-cost-meter contributors

@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, rmdirSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { apply } from '../lib/bootstrap.js'
+import { applyGui } from '../lib/gui-startup.js'
+import { TYPERT as dispatch } from '../lib/typert-registration.js'
+import { TYPERT as contract } from '../lib/typert.host.js'
+
+for (const [i, method] of dispatch.invocations.entries()) {
+  const expected = contract.invocations[i]
+  assert.equal(method.method, expected.method)
+  assert.equal(method.result.create(), expected.result.schema)
+  for (const [j, parameter] of method.parameters.entries()) {
+    assert.equal(parameter.codec.schema, expected.parameters[j].codec.create())
+  }
+}
+
+const dir = mkdtempSync(join(tmpdir(), 'dsh-cm-before-gui-'))
+const previousHome = process.env.DSH_HOME
+const services = new Map([['profileContext', { name: 'web' }]])
+const effects = [], streams = [], events = []
+const path = join(dir, 'storages', 'cost-meter', 'ledger.json')
+try {
+  process.env.DSH_HOME = dir
+  const ctx = {
+    get: name => services.get(name),
+    provide: (name, value) => services.set(name, value),
+    inject() {},
+    effect(setup) { const dispose = setup(); if (typeof dispose === 'function') effects.push(dispose) },
+    on(name, listener) { if (name === 'llm/stream') streams.push(listener); if (name === 'session/event') events.push(listener); return () => {} },
+  }
+  await apply(ctx)
+  assert.equal(existsSync(path), false, 'installing GUI hooks does not open or populate a ledger')
+  assert.equal(streams.length, 1)
+  const options = { sessionId: 'first-live-call', provider: 'deepseek', model: 'deepseek-v4-flash' }
+  const emit = (type, step, seq, data = {}) => {
+    for (const listener of [...events]) listener({ id: options.sessionId }, {
+      type, seq, time: Date.now(), data: { turn: 1, step, ...data },
+    })
+  }
+  const message = { message: { source: options }, usage: { inputTokens: 15, outputTokens: 6 } }
+  emit('step/start', 1, 4)
+  for await (const chunk of streams[0](options, async function* () {
+    yield { type: 'usage', usage: { inputTokens: 15, outputTokens: 6 } }
+  })) assert.equal(chunk.type, 'usage')
+  emit('assistant/message', 1, 5, message)
+  // A middleware returned a complete stream without invoking the billing hook.
+  emit('step/start', 2, 6)
+  emit('assistant/message', 2, 7, message)
+  emit('assistant/message', 2, 7, message)
+  emit('step/start', 3, 8)
+  for await (const chunk of streams[0](options, async function* () { yield { type: 'finish' } })) assert.equal(chunk.type, 'finish')
+  emit('assistant/message', 3, 9, message)
+  const service = services.get('costMeter')
+  const [one, two] = await Promise.all([service.getSessionCost(options.sessionId), service.getSessionCost(options.sessionId)])
+  assert.deepEqual(one, two)
+  assert.equal(one.own.calls, 3)
+  assert.equal(one.own.input, 45)
+  assert.equal(streams.length, 1, 'starting the host adds no second billing listener')
+  for (const dispose of effects.splice(0).reverse()) await dispose()
+  const saved = Object.values(JSON.parse(readFileSync(path, 'utf8')).days).flatMap(day => day.sessions)
+  assert.equal(saved.find(row => row.id === options.sessionId).calls, 3)
+  for (const corruptBackup of [false, true]) {
+    if (corruptBackup) writeFileSync(path + '.config-bak', 'incomplete backup')
+    else rmSync(path + '.config-bak', { force: true })
+    applyGui(ctx, () => assert.fail('a legacy ledger must wait for the conversation'), dispatch)
+    assert.equal(typeof services.get('costMeter').getLocalState, 'function')
+    for (const dispose of effects.splice(0).reverse()) await dispose()
+  }
+  // #691: a profile check must not start the ledger, scan all installed
+  // packages or sit on the event loop while another process holds a lock.
+  services.set('profileContext', { name: 'desktop' })
+  let scans = 0
+  services.set('pluginManager', {
+    listBundles(options) {
+      assert.deepEqual(options?.names, ['dsh-context'])
+      scans++
+      return [{ name: 'dsh-context', enabled: true, version: '0.90.1' }]
+    },
+  })
+  await apply(ctx)
+  const desktop = services.get('costMeter')
+  const server = createServer((req, res) => { res.writeHead(401); res.end('unauthorized') })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  const lock = path + '.lock'
+  mkdirSync(lock)
+  try {
+    const peers = await Promise.all(Array.from({ length: 16 }, () => desktop.getContextIntegration()))
+    assert.ok(peers.every(peer => peer.compatible && peer.version === '0.90.1'))
+    assert.equal(scans, 1)
+    let settled = false
+    const reads = Promise.all([desktop.getLocalState(), desktop.getLocalState()]).finally(() => { settled = true })
+    reads.catch(() => {})
+    const response = await fetch('http://127.0.0.1:' + server.address().port, { signal: AbortSignal.timeout(3000) })
+    assert.equal(response.status, 401)
+    assert.equal(await response.text(), 'unauthorized')
+    assert.equal(settled, false, 'HTTP must return while both snapshots still wait for the lock')
+    rmdirSync(lock)
+    const snapshots = await reads
+    assert.equal(snapshots[0].today.calls, snapshots[1].today.calls)
+    assert.equal(scans, 1)
+  } finally {
+    if (existsSync(lock)) rmdirSync(lock)
+    server.closeAllConnections()
+    await new Promise(done => server.close(done))
+  }
+} finally {
+  for (const dispose of effects.reverse()) await dispose()
+  if (previousHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = previousHome
+  rmSync(dir, { recursive: true, force: true })
+}
+console.log('[ok] GUI dispatch retains the full RPC contract. The first live model call is billed once before opening a conversation.')

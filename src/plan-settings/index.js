@@ -1,0 +1,926 @@
+/** On-demand subscription settings, including WorkBuddy account statistics. */
+window.__ModuleLoader__.load({ id: 'dsh-cost-meter', chunk: 'client.plan-accounts.js', factory: (require, defineStyles) => {
+    const sheet = defineStyles?.(() => accountEditorCss)
+  const { createElement: el, useState, useEffect, useRef, Fragment } = require('react')
+  const subscriptionCatalog = /* SUBSCRIPTION_CATALOG_SOURCE */ {}
+  // 内置余额站点登录模板(与宿主 lib/balance-login-sites.js 同源,构建期注入):
+  // 设置页据此判断这条余额卡能不能「填账号密码点一下就登录」,避免前后端各写一份站点表。
+  /* BALANCE_LOGIN_SITES_SOURCE */
+    const accountEditorCss = `
+      .cm-cred-row{display:grid;grid-template-columns:minmax(120px,190px) minmax(0,1fr);align-items:baseline;gap:2px 16px;padding:8px 0;border-top:1px solid var(--dsw-alias-border-l1);min-width:0}
+      .cm-cred-row:first-of-type{border-top:0;padding-top:2px}
+      .cm-cred-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;min-width:0}
+      .cm-cred-name{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary)}
+      .cm-cred-var{font-size:11px;font-family:ui-monospace,Consolas,monospace;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}
+      .cm-cred-row>.cm-field{flex-direction:row;flex-wrap:wrap;align-items:center;gap:8px;padding:0}
+      @media (max-width:560px){.cm-cred-row{grid-template-columns:minmax(0,1fr)}.cm-cred-row>.cm-field{margin-top:2px}}
+      .cm-account-editor,.cm-account-fields,.cm-account-select{display:grid;min-width:0;gap:10px}
+      .cm-quota-hidden{margin-top:16px}.cm-quota-hidden>summary{cursor:pointer}.cm-quota-hidden>.cm-budget-head{padding:6px 0;justify-content:space-between}
+      .cm-account-editor{gap:14px}
+      .cm-account-select{gap:4px}
+      .cm-account-select select.cm-input{box-sizing:border-box;width:100%;max-width:100%}
+      .cm-account-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}
+      .cm-account-actions input.cm-input{box-sizing:border-box;flex:1 1 13rem;min-width:0;max-width:100%}
+      .cm-account-actions button{flex:none}
+      .cm-account-visible{display:flex;flex-wrap:wrap;gap:6px 14px;min-width:0;margin:0;padding:7px 10px 10px}
+      .cm-account-visible label{display:inline-flex;align-items:center;gap:5px;min-width:0;overflow-wrap:anywhere}
+    `
+  return { mount(helpers) {
+    const { formatTokens, collapseHeader, planProviderLabelOf, Tooltip, GoQuotaCard, sortQuotaCards, CODING_PLAN_ROWS, GATEWAY_PROVIDERS, miniMaxRow, miniMaxResetText, GATEWAY_PROVIDER_LABELS, useQuotaRefresh, miniMaxWindowsOf, MiniMaxPlanCard, barDirectionOf, quotaWindowRow, codingPlanWindowLabel, quotaLabel, codingPlanWindowEntries, numInput, CredentialField, QuotaCard, gatewayWindowReading, resolveLocale, formatMoneyUsd, formatBalanceMoney, quotaPlacementValue, quotaPlacementPatch, quotaPlacementOptions, displayOptions, BalanceBar, segmentsForCustomBalance, customBalanceUnitOf, customBalanceDetailText, formatCustomBalanceMoney, resolveCustomBalanceLabel } = helpers
+    const gatewayVarOf = (source, status) => {
+      if (typeof source?.keyVar === 'string' && source.keyVar.length > 0) return source.keyVar
+      if (['magpie', 'antigravity-manager'].includes(source?.type)) return null
+      const stem = String(source?.id ?? '').toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'GATEWAY'
+      const prefix = 'CLIPROXYAPI_MANAGEMENT_KEY_' + stem
+      return Object.keys(status ?? {}).find(name => name === prefix || name.startsWith(prefix + '_')) ?? prefix
+    }
+    /** 单张网关来源卡片(可多实例:标题行有开关与删除,其余配置收在展开区)。 */
+    /* SECRET_HEADER_FILTER */
+
+    function randomSourceId() {
+      return crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        byte => byte.toString(16).padStart(2, '0')).join('')
+    }
+
+    function QuotaSourceRecovery({ sources, entries, api, removed, restore, locale }) {
+      const en = locale === 'en'
+      const [saved, setSaved] = useState(null), [file, setFile] = useState(null), [error, setError] = useState('')
+      const readId = useRef(0)
+      const readSaved = async event => {
+        const revision = ++readId.current
+        if (!event.currentTarget.open) return
+        setError(''); setSaved(null)
+        try {
+          const value = await api.getQuotaSourceRecovery()
+          if (revision === readId.current) setSaved(value)
+        } catch { if (revision === readId.current) { setSaved({}); setError(en ? 'Recent sources could not be read.' : '未能读取最近删除的来源。') } }
+      }
+      const openFile = async event => {
+        const input = event.currentTarget, selected = input.files?.[0]
+        if (!selected) return
+        input.value = ''; setError(''); setFile(null)
+        try {
+          const backup = JSON.parse(await selected.text())
+          const importedGateways = new Map(), customBalances = []
+          const pick = (row, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]]))
+          for (const config of [backup.quotaRecovery, backup.config ?? backup].filter(Boolean)) {
+            const gateways = config.gatewayQuotas?.sources ?? (Array.isArray(config.gatewayQuotas) ? config.gatewayQuotas : [])
+            for (const row of gateways) if (typeof row?.id === 'string' && !importedGateways.has(row.id)) {
+              importedGateways.set(row.id, { ...pick(row, ['type', 'label', 'baseURL', 'display', 'refreshMinutes', 'includeProviders', 'antigravityOnlyGemini', 'hiddenAccountIds', 'mergeWorkBuddyAccounts', 'windowOrder', 'hiddenWindows', 'accountOrder', 'countDisplay']),
+                id: randomSourceId(), enabled: false, allowedHosts: [], allowInsecureHttp: false })
+            }
+            const custom = config.customBalances ?? (config.customBalance?.request?.url ? [config.customBalance] : [])
+            for (const row of custom) if (typeof row?.request?.url === 'string') {
+              const source = pick(row, ['adapter', 'label', 'labelEn', 'display', 'unit', 'convertToDisplayCurrency', 'refreshMinutes', 'channels', 'dashboardUrl', 'extract', 'grantAmount', 'grantStart', 'grantExpiry'])
+              const headers = Object.entries(row.request.headers ?? {}).filter(([name, value]) => typeof value === 'string' && !value.includes('{{') && !looksLikeSecretHeaderValue(name, value))
+              source.request = { ...pick(row.request, ['url', 'method', 'body']), headers: Object.fromEntries(headers) }
+              customBalances.push({ ...source, enabled: false, allowedHosts: [], allowInsecureHttp: false })
+            }
+          }
+          if (!importedGateways.size && !customBalances.length) throw Error()
+          setFile({ importedGateways, customBalances })
+        } catch { setError(en ? 'This file contains no readable quota sources.' : '这个文件中没有可读取的额度来源。') }
+      }
+      const identity = row => JSON.stringify([row.adapter ?? '', row.label ?? '', row.request?.url ?? '', row.request?.method ?? 'GET'])
+      const candidates = new Map()
+      // The backup ID only identifies already configured sources. Credentials use the new local ID.
+      for (const [backupId, row] of file?.importedGateways ?? []) {
+        if (!sources.some(source => source.id === backupId || source.id === row.id))
+          candidates.set('import:' + row.id, { kind: 'gateway', source: row })
+      }
+      for (const config of [file, saved]) {
+        for (const row of config?.gatewayQuotas?.sources ?? []) if (typeof row?.id === 'string' && !sources.some(source => source.id === row.id))
+          candidates.set('gateway:' + row.id, { kind: 'gateway', source: row })
+        for (const row of config?.customBalances ?? []) if (typeof row?.request?.url === 'string' && !entries.some(source => identity(source) === identity(row)))
+          candidates.set('custom:' + identity(row), { kind: 'custom', source: row })
+      }
+      const full = kind => kind === 'gateway' ? sources.length >= 4 : entries.length >= 8
+      const name = row => (en && row.labelEn) || row.label || row.type || row.adapter || (en ? 'Custom balance' : '自定义余额')
+      return el(Fragment, null,
+        removed ? el('div', { role: 'status', className: 'cm-buttons' }, el('span', null, (en ? 'Removed ' : '已删除 ') + name(removed.source)),
+          el('button', { type: 'button', className: 'cm-btn small', disabled: full(removed.kind), onClick: () => restore(removed.kind, removed.source, removed.index) }, en ? 'Undo' : '撤销删除')) : null,
+        el('details', { className: 'cm-quota-recovery', onToggle: readSaved },
+          el('summary', { className: 'cm-note' }, en ? 'Restore quota sources' : '恢复额度来源'),
+          saved && !candidates.size ? el('p', { className: 'cm-note' }, en ? 'No removed sources found. Choose a backup from before deletion or add the source again below.' : '没有可恢复的记录。可以选择删除前的配置备份，也可以用页面底部的按钮重新添加来源。') : null,
+          [...candidates].map(([key, { kind, source }]) => el('div', { key, className: 'cm-buttons' }, el('span', null, name(source) + ' · ' + (source.baseURL || source.request?.url || source.id)),
+            el('button', { type: 'button', className: 'cm-btn small', disabled: full(kind), onClick: () => restore(kind, source) }, en ? 'Restore' : '恢复'))),
+          el('label', { className: 'cm-note' }, en ? 'Import a backup. Check the address and configure credentials before enabling imported sources.' : '导入账本或配置备份。请核对地址、配置凭据后启用导入的来源。',
+            el('input', { type: 'file', accept: '.json,.config-bak,.bak', onChange: openFile })),
+          error ? el('p', { role: 'status' }, error) : null))
+    }
+
+    // Quota cards show host reason codes in the UI language; the dictionary lives in the lazy chunk.
+    let lazySuperGrokReason = null
+    function useSuperGrokReason(code, locale) {
+      const [reason, setReason] = useState(null)
+      useEffect(() => {
+        if (!code) return
+        let live = true
+        lazySuperGrokReason ??= require.async('./client.supergrok-auth.js').then(module => module.reasonText)
+        lazySuperGrokReason.then(fn => { if (live) setReason(() => fn) }).catch(() => { lazySuperGrokReason = null })
+        return () => { live = false }
+      }, [code])
+      return code && reason ? reason(code, locale === 'en') : ''
+    }
+    let lazySuperGrokPanel = null
+    function NativeSuperGrokAuth(props) {
+      const [panel, setPanel] = useState(null)
+      useEffect(() => {
+        let live = true
+        // api.superGrokAuth mounts the chunk's RPC contribution; only the component is needed here.
+        lazySuperGrokPanel ??= require.async('./client.supergrok-auth.js').then(module => module.Panel)
+        lazySuperGrokPanel.then(component => { if (live) setPanel(() => component) }).catch(() => { lazySuperGrokPanel = null })
+        return () => { live = false }
+      }, [])
+      return panel ? el(panel, props) : el('p', { className: 'cm-note' }, props.locale === 'en' ? 'Loading SuperGrok sign-in…' : '正在加载 SuperGrok 登录…')
+    }
+
+    function GatewayQuotaCard(props) {
+      const { state, api, t, draft, setDraft, index } = props
+      const config = state.config
+      const base = draft ?? config
+      const labelOf = value => quotaLabel(value, t, base.translateGatewayQuotaLabels, config.activeLocale)
+      const sources = base.gatewayQuotas?.sources ?? []
+      const s = sources[index] ?? {}
+      const snapshots = Array.isArray(state.gatewayQuotas) ? state.gatewayQuotas : []
+      const live = snapshots.find(q => q.id === s.id) ?? { id: s.id, status: 'off', accounts: [], unsupportedProviders: [] }
+      const reasonText = useSuperGrokReason(s.type === 'supergrok' ? live.code : '', resolveLocale(config))
+      const agyLink = s.type === 'agy-link', agyAcp = s.type === 'antigravity-acp', clientOnly = agyLink || agyAcp || ['subscriptions', 'supergrok'].includes(s.type)
+      const saved = config.gatewayQuotas?.sources?.find(source => source.id === s.id)
+      const varName = clientOnly ? null : gatewayVarOf(saved ?? s, state.customVarStatus)
+      const [open, setOpen] = useState(false)
+      const [busy, msg, doRefresh] = useQuotaRefresh(t, () => api.refreshGatewayQuota(s.id))
+      const write = next => {
+        if (draft === null) return
+        setDraft({ ...draft, gatewayQuotas: { ...(draft.gatewayQuotas ?? config.gatewayQuotas ?? {}), sources: next } })
+      }
+      const patch = value => write(sources.map((x, i) => i === index ? { ...x, ...value } : x))
+      const field = (label, value, onChange) => el('div', { className: 'cm-field' }, el('label', null, label), el('input', { className: 'cm-input', 'aria-label': label, value: value ?? '', onChange }))
+      const words = (zh, en) => resolveLocale(config) === 'en' ? en : zh
+      const choices = (rows, orderKey, hiddenKey) => {
+        const ranks = new Map((s[orderKey] ?? []).map((id, i) => [id, i]))
+        const sorted = rows.slice().sort((a, b) => (ranks.get(a.id) ?? Infinity) - (ranks.get(b.id) ?? Infinity))
+        return sorted.map((row, index) => {
+          const label = row.provider ? row.provider + ' · ' + row.label : labelOf(row.label)
+          const move = offset => {
+            const ids = sorted.map(item => item.id)
+            ids.splice(index + offset, 0, ...ids.splice(index, 1))
+            patch({ [orderKey]: ids })
+          }
+          return el('div', { key: orderKey + row.id }, el('label', null,
+            el('input', { type: 'checkbox', checked: !s[hiddenKey]?.includes(row.id), onChange: event => {
+              const hidden = new Set(s[hiddenKey] ?? [])
+              if (event.target.checked) hidden.delete(row.id)
+              else hidden.add(row.id)
+              patch({ [hiddenKey]: [...hidden] })
+            } }), label),
+            ...[-1, 1].map(offset => el('button', { key: offset, type: 'button', className: 'cm-btn small',
+              'aria-label': (offset < 0 ? words('上移 ', 'Move up ') : words('下移 ', 'Move down ')) + label,
+              disabled: !sorted[index + offset], onClick: () => move(offset) }, offset < 0 ? '↑' : '↓')))
+        })
+      }
+      const windowRow = (window, i) => {
+        const label = labelOf(window?.label) || codingPlanWindowLabel(window?.id || '', t) || t('gatewaySourceUnknown')
+        const reading = gatewayWindowReading(window, barDirectionOf(config, 'plan'), t, s.countDisplay)
+        if (reading) return el('div', { key: i, className: 'cm-mm-row wide' }, label + ' · ' + labelOf(reading))
+        const view = miniMaxRow(label, window, agyLink ? 'remaining' : barDirectionOf(config, 'plan'), t)
+        return el(Fragment, { key: window?.id || i }, view.row, window?.resetsAt ? el('div', { className: 'cm-note' }, miniMaxResetText(window, t)) : null)
+      }
+      const rem = v => t('customBalanceRemaining', { amount: v ?? '—' })
+      const pkgRow = (pkg, i) => el('div', { key: pkg.id || i, className: 'cm-mm-row wide' }, el('span', { className: 'cm-bbox-label' }, labelOf(pkg.label) || t('package')), el('span', { className: 'cm-bbox-pct cm-num' }, (pkg.used ?? '—') + ' / ' + (pkg.limit ?? '—')), el('span', { className: 'cm-bbox-pct cm-num' }, rem(pkg.remaining)))
+      const credits = value => value == null ? null : el(Fragment, null, el('div', { className: 'cm-mm-row wide' }, el('span', { className: 'cm-bbox-label' }, labelOf(value.unit) || t('credits')), value.used == null && value.limit == null ? el('span', { className: 'cm-bbox-pct cm-num' }, value.remaining == null ? '—' : (value.unit === 'USD' ? '$' + value.remaining : rem(value.remaining))) : el(Fragment, null, el('span', { className: 'cm-bbox-pct cm-num' }, (value.used ?? '—') + ' / ' + (value.limit ?? '—')), el('span', { className: 'cm-bbox-pct cm-num' }, rem(value.remaining)))), (value.packages ?? []).map(pkgRow))
+      const account = (a, i) => el('div', { key: a.id || i, className: 'cm-budget', style: { marginTop: '8px', padding: '10px 12px' } }, el('div', { className: 'cm-budget-head' }, el('strong', null, (GATEWAY_PROVIDER_LABELS[a.provider] ?? a.provider ?? t('gatewaySourceUnknown')) + ' · ' + (a.label || t('gatewaySourceUnknown'))), el('span', { className: 'cm-hint' }, a.status)), a.plan ? el('div', { className: 'cm-note' }, a.plan) : null, a.windows.length > 0 ? el('div', { className: 'cm-go-list' }, a.windows.map(windowRow)) : null, s.type === 'magpie' && a.windows.some(w => w.creditRemaining != null) ? null : credits(a.credits), a.message ? el('div', { className: 'cm-note' }, a.message) : null)
+      return el(QuotaCard, {
+        onHide: props.onHide, display: s.display, onSidebar: display => patch({ display }),
+        name: s.label || s.id || t('gatewayQuotaTitle'),
+        enabled: s.enabled === true, saved, busy, open, errorMsg: msg,
+        statusNode: el('div', { className: 'cm-note' }, t('gatewaySourceStatus') + ': ' + (live.status ?? t('gatewaySourceUnknown')) + (live.serverVersion ? ' · ' + live.serverVersion : '') + (live.fetchedAt > 0 ? ' · ' + t('gatewaySourceFetchedAt', { time: new Date(live.fetchedAt).toLocaleTimeString() }) : '') + (reasonText || live.message ? ' · ' + (reasonText || live.message) : '')),
+        configNode: el(Fragment, null,
+          s.type === 'supergrok' ? el(NativeSuperGrokAuth, { api, sourceId: s.id, locale: resolveLocale(config), onQuotaRefresh: doRefresh }) : null,
+          el('div', { className: 'cm-grid' },
+            field(t('gatewaySourceLabel'), s.label, e => patch({ label: e.target.value })),
+            !clientOnly && field(t('gatewaySourceBaseURL'), s.baseURL, e => patch({ baseURL: e.target.value })),
+            el('div', { className: 'cm-field' }, el('label', null, t('gatewaySourceDisplay')), el('select', { className: 'cm-input', value: s.display ?? 'both', onChange: e => patch({ display: e.target.value }) }, ...displayOptions(t))),
+            el('div', { className: 'cm-field' }, el('label', null, t('gatewaySourceRefreshInterval')), numInput({ value: s.refreshMinutes ?? 15 }, v => patch({ refreshMinutes: Math.min(1440, Math.max(1, Math.floor(v))) }))),
+            !clientOnly && field(t('gatewaySourceAllowlist'), (s.allowedHosts ?? []).join(', '), e => patch({ allowedHosts: e.target.value.split(/[\s,;]+/).filter(Boolean) })),
+            !clientOnly && el('label', { className: 'cm-check' },
+              el('input', { type: 'checkbox', checked: s.allowInsecureHttp === true, onChange: e => patch({ allowInsecureHttp: e.target.checked }) }),
+              el('span', null, t('customBalanceHttp'))),
+          ((!clientOnly && s.type !== 'magpie') || agyAcp) && el('label', { className: 'cm-check' },
+            el('input', { type: 'checkbox', checked: s.antigravityOnlyGemini === true, onChange: e => patch({ antigravityOnlyGemini: e.target.checked }) }),
+            el('span', null, t('gatewayOnlyGemini')))),
+          s.type === 'magpie' && !s.baseURL ? el('p', { className: 'cm-note' }, resolveLocale(config) === 'en' ? 'Using the first configured Magpie connector line and its credentials.' : '地址留空时使用 Magpie 连接器的第一条已配置线路及其凭据。') : varName ? el('div', { className: 'cm-field' }, el('label', null, t(s.type === 'antigravity-manager' ? 'managerCredential' : 'gatewaySourceCredential')), el(CredentialField, { target: 'customVar:' + varName, configured: state.customVarStatus?.[varName]?.configured === true, source: state.customVarStatus?.[varName]?.source ?? '', t, api, placeholder: varName })) : !clientOnly && el('p', { className: 'cm-note' }, t('managerSaveFirst')),
+          s.type === 'magpie' && el('fieldset', { className: 'cm-account-visible' },
+            el('legend', null, resolveLocale(config) === 'en' ? 'Visible quota accounts' : '显示的额度账号'),
+            el('label', null, words('额度显示', 'Quota display'), el('select', { className: 'cm-input', value: s.countDisplay ?? 'auto', onChange: e => patch({ countDisplay: e.target.value }) },
+              ...[['auto', words('跟随套餐设置', 'Plan setting')], ['remaining', words('剩余 / 总额', 'Remaining / total')], ['used', words('已用 / 总额', 'Used / total')], ['percent', words('百分比', 'Percentage')]].map(([value, title]) => el('option', { key: value, value }, title)))),
+            choices(live.magpieAccounts ?? live.accounts, 'accountOrder', 'hiddenAccountIds'),
+            choices(live.magpieWindows ?? [], 'windowOrder', 'hiddenWindows'),
+            s.hiddenAccountIds?.length > 0 && el('button', { type: 'button', className: 'cm-btn small', onClick: () => patch({ hiddenAccountIds: [] }) }, resolveLocale(config) === 'en' ? 'Show all' : '全部显示'),
+            el('label', null, el('input', { type: 'checkbox', checked: s.mergeWorkBuddyAccounts === true,
+              onChange: event => patch({ mergeWorkBuddyAccounts: event.target.checked }) }),
+              resolveLocale(config) === 'en' ? 'Combine WorkBuddy account credits' : '合并 WorkBuddy 账号积分')),
+          live.unsupportedProviders.length > 0 ? el('div', { className: 'cm-note' }, t('gatewaySourceUnsupported') + ': ' + live.unsupportedProviders.join(', ')) : null,
+          live.accounts.length > 0 ? live.accounts.map(account) : ['ok', 'partial'].includes(live.status) ? el('div', { className: 'cm-bal-line' }, t('gatewaySourceNoAccounts')) : null),
+        onToggle: value => patch({ enabled: value }),
+        onRefresh: doRefresh,
+        onRemove: props.onRemove,
+        onToggleOpen: () => setOpen(v => !v),
+        t,
+      })
+    }
+
+    /* CUSTOM_BALANCE_EDITOR_SOURCE */
+
+    /* QUOTA_SECTION_SOURCE */
+    function AccountCredentialField(props) {
+      const { state, draft, setDraft, target, api } = props
+      const text = (zh, en) => resolveLocale(state.config) === 'en' ? en : zh
+      const source = target.replace(/\.(ak|sk)$/, '')
+      const multiple = source !== 'balance'
+      const selectionLabel = source === 'balance' ? text('当前账号', 'Current account') : text('查询并显示的账号', 'Account to query and display')
+      const groups = (draft ?? state.config).queryAccounts ?? {}
+      const group = groups[source] ?? { selected: 'default', accounts: [] }
+      const saved = state.config.queryAccounts?.[source]?.selected ?? 'default'
+      const [name, setName] = useState(''), [busy, setBusy] = useState(false), [error, setError] = useState('')
+      const current = group.accounts.find(row => row.id === group.selected)
+      const [rename, setRename] = useState(current?.label ?? '')
+      useEffect(() => setRename(current?.label ?? ''), [current?.id, current?.label])
+      const pending = saved !== group.selected || draft === null || busy
+      const change = value => setDraft({ ...draft, queryAccounts: { ...groups, [source]: value } })
+      const shown = group.displayed ?? group.accounts.map(row => row.id)
+      const add = () => {
+        const label = name.trim()
+        if (!label || group.accounts.length >= 10 || pending) return
+        if (group.accounts.some(row => row.label.toLowerCase() === label.toLowerCase())) { setError(text('账号名称已存在', 'Account name already exists')); return }
+        const id = randomSourceId()
+        const next = { ...group, selected: id, accounts: [...group.accounts, { id, label }] }
+        // If the existing default key is still being detected, let the host
+        // resolve it before persisting a list that would exclude that account.
+        if (multiple && (group.displayed || group.selected !== 'default' || props.configured))
+          next.displayed = [...new Set([...shown, group.selected, id])]
+        change(next)
+        setName(''); setError('')
+      }
+      const saveName = () => {
+        const label = rename.trim()
+        if (!label || pending || !current) return
+        if (group.accounts.some(row => row.id !== current.id && row.label.toLowerCase() === label.toLowerCase())) { setError(text('账号名称已存在', 'Account name already exists')); return }
+        change({ ...group, accounts: group.accounts.map(row => row.id === current.id ? { ...row, label } : row) }); setError('')
+      }
+      const remove = async () => {
+        if (pending || group.selected === 'default') return
+        setBusy(true); setError('')
+        try {
+          const targets = source === 'codingPlans.volcengine' ? [source + '.ak', source + '.sk'] : [source]
+          for (const key of targets) {
+            const result = await api.clearCredential(key + '@' + group.selected)
+            if (result?.ok === false) throw Error(result.message || text('清除凭据失败', 'Could not clear credential'))
+          }
+          const accounts = group.accounts.filter(row => row.id !== group.selected)
+          change({ ...group, selected: source === 'balance' ? accounts[0]?.id ?? 'default' : 'default', accounts, ...(group.displayed ? { displayed: group.displayed.filter(id => id !== group.selected) } : {}) })
+        } catch (e) { setError(String(e?.message ?? e)) }
+        finally { setBusy(false) }
+      }
+      return el('div', { className: 'cm-account-editor', 'data-query-account': target },
+        !sheet?.managed && el('style', null, accountEditorCss),
+        !target.endsWith('.sk') ? el('div', { className: 'cm-account-fields' },
+          el('label', { className: 'cm-account-select' }, selectionLabel,
+            el('select', { className: 'cm-input', 'aria-label': selectionLabel, value: group.selected, disabled: busy || draft === null, onChange: e => change({ ...group, selected: e.target.value }) },
+              el('option', { value: 'default' }, text('默认账号（现有配置）', 'Default account (existing configuration)')),
+              ...group.accounts.map(row => el('option', { key: row.id, value: row.id }, row.label)))),
+          el('div', { className: 'cm-account-actions' },
+            el('input', { className: 'cm-input', type: 'text', value: name, maxLength: 64, autoComplete: 'off', 'aria-label': text('新账号名称', 'New account name'), placeholder: text('如：工作账号', 'e.g. Work account'), disabled: pending, onChange: e => setName(e.target.value) }),
+            el('button', { className: 'cm-btn small', type: 'button', disabled: pending || !name.trim() || group.accounts.length >= 10, onClick: add }, text('添加账号', 'Add account')),
+            group.selected !== 'default' ? el('button', { className: 'cm-btn small', type: 'button', disabled: pending, onClick: remove }, text('移除账号', 'Remove account')) : null),
+          current ? el('div', { className: 'cm-account-actions' },
+            el('input', { className: 'cm-input', value: rename, maxLength: 64, 'aria-label': text('账号名称', 'Account name'), disabled: pending, onChange: e => setRename(e.target.value) }),
+            el('button', { className: 'cm-btn small', type: 'button', disabled: pending || !rename.trim() || rename.trim() === current.label, onClick: saveName }, text('保存名称', 'Save name'))) : null,
+          multiple && group.accounts.length > 0 ? el('fieldset', { className: 'cm-account-visible' },
+            el('legend', null, text('同时显示额度的账号', 'Accounts shown together')),
+            ...[{ id: 'default', label: text('默认账号', 'Default account') }, ...group.accounts].map(row =>
+              el('label', { key: row.id }, el('input', { type: 'checkbox',
+                disabled: pending || row.id === group.selected, checked: row.id === group.selected || shown.includes(row.id),
+                onChange: event => {
+                  const displayed = new Set(shown)
+                  if (event.target.checked) displayed.add(row.id); else displayed.delete(row.id)
+                  change({ ...group, displayed: [...displayed] })
+                } }), ' ', row.label))) : null,
+          source === 'balance' && state.balanceAccounts?.length ? el('div', { className: 'cm-scroll', 'data-balance-accounts': true },
+            ...state.balanceAccounts.map(row => el('div', { key: row.id, style: { display: 'flex', gap: 10, alignItems: 'center', padding: '8px 10px' } },
+              el('span', { style: { flex: 1, minWidth: 0, overflowWrap: 'anywhere' } }, row.label),
+              el('span', { className: 'cm-num', title: row.message || undefined }, row.status === 'ok' ? formatBalanceMoney(row.totalBalance, state.config, row.currency) : text('查询失败', 'Query failed')),
+              el('button', { className: 'cm-btn small', type: 'button', disabled: pending || row.id === group.selected, onClick: () => change({ ...group, selected: row.id }) }, row.id === group.selected ? text('当前', 'Current') : text('切换', 'Use'))))) : null,
+          error ? el('p', { role: 'alert', className: 'cm-msg err' }, error) : null) : null,
+        el(CredentialField, { ...props, key: target + '@' + group.selected, target: target + '@' + group.selected, disabled: props.disabled || pending, configured: !pending && props.configured }))
+    }
+    function WorkBuddyAccounts({ live, config, setPlan, state }) {
+      const text = (zh, en) => resolveLocale(state.config) === 'en' ? en : zh
+      const data = live.workbuddy, rows = data?.accounts ?? [], scope = config.accountScope ?? 'current'
+      const ids = new Set(config.accountIds ?? [])
+      const selected = rows.filter(row => scope === 'all' || (scope === 'current' ? row.current : ids.has(row.id)))
+      const number = value => typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString(undefined, { maximumFractionDigits: 4 }) : '—'
+      const sum = key => selected.length && selected.every(row => typeof row[key] === 'number') ? selected.reduce((sum, row) => sum + row[key], 0) : null
+      const equiv = bucket => Object.entries(bucket?.byProviderModel ?? {}).reduce((sum, [key, row]) => /^(workbuddy|workbuddy-ai|workbuddy-global|workbuddy-subscription|xdpool|xdpool-global):/.test(key) ? sum + (row.cost ?? 0) : sum, 0)
+      return el('section', { className: 'cm-workbuddy-accounts', style: { minWidth: 0 } },
+        el('div', { className: 'cm-field' }, el('label', null, text('积分来源', 'Credit source')),
+          el('select', { className: 'cm-input', 'aria-label': text('积分来源', 'Credit source'), value: config.accountSource ?? 'auto', onChange: e => setPlan('accountSource', e.target.value) },
+            ...[['auto', text('自动识别', 'Automatic')], ['connect', text('WorkBuddy 连接插件', 'WorkBuddy connectors')], ['xdpool', 'dsh-xdpool']].map(([value, label]) => el('option', { value, key: value }, label))),
+          el('p', { className: 'cm-note' }, text('自动识别优先读取连接插件的账号列表，其次读取 XD Pool。两者同时使用时可指定来源。', 'Automatic uses connector accounts first, then XD Pool. Select a source when using both.'))),
+        el('div', { className: 'cm-field' }, el('label', null, text('统计账号', 'Accounts to include')),
+          el('select', { className: 'cm-input', 'aria-label': text('统计账号', 'Accounts to include'), value: scope, onChange: e => setPlan('accountScope', e.target.value) },
+            ...[['current', text('当前账号（各区域）', 'Current account per region')], ['all', text('全部账号', 'All accounts')], ['selected', text('勾选账号', 'Select accounts')]].map(([value, label]) => el('option', { value, key: value }, label)))),
+        data?.incomplete ? el('p', { className: 'cm-note', role: 'status' }, text('部分区域查询失败，当前汇总不完整。', 'Some regions could not be queried; totals are incomplete.')) : null,
+        data?.historyUnavailable ? el('p', { className: 'cm-note', role: 'status' }, text('历史统计暂时无法读取，原记录已保留；余额仍可查看。', 'History is unavailable and has been preserved; balances are still available.')) : null,
+        rows.length ? el('div', { style: { maxHeight: 260, overflow: 'auto', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 8 } },
+          ...rows.map((row, index) => el('label', { key: row.id, style: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px', minWidth: 0 } },
+            el('input', { type: 'checkbox', checked: scope === 'all' || (scope === 'current' ? row.current : ids.has(row.id)), disabled: scope !== 'selected',
+              'aria-label': row.name || text('账号 ', 'Account ') + (index + 1), onChange: e => { const next = new Set(ids); e.target.checked ? next.add(row.id) : next.delete(row.id); setPlan('accountIds', [...next]) } }),
+            el('span', { style: { flex: 1, minWidth: 0, overflowWrap: 'anywhere' } }, row.name || text('账号 ', 'Account ') + (index + 1),
+              el('small', { style: { display: 'block', opacity: .65 } }, row.region === 'cn' ? text('国内', 'CN') : text('国际', 'Global'))),
+            el('span', { style: { textAlign: 'right', flexShrink: 0 } }, number(row.remaining), el('small', { style: { display: 'block', opacity: .65 } }, text('今日减少 ', 'Decrease today ') + number(row.observedToday))))))
+          : el('p', { className: 'cm-note' }, text('刷新后显示账号。旧连接插件未提供账号列表时，仍可查看当前账号积分。', 'Refresh to load accounts. Older connectors can still show current credits without an account list.')),
+        el('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2,minmax(0,1fr))', gap: 8, marginTop: 10 } },
+          ...[['remaining', text('剩余积分', 'Credits remaining')], ['observedToday', text('今日观测减少', 'Observed decrease today')], ['observedWeek', text('近 7 天观测减少', 'Observed decrease, 7 days')], ['observedTotal', text('启用以来观测减少', 'Observed decrease since enabled')]].map(([key, label]) =>
+            el('div', { key, style: { padding: 8, borderRadius: 6, background: 'var(--dsw-alias-bg-layer-1)', minWidth: 0, overflowWrap: 'anywhere' } }, el('small', null, label), el('strong', { style: { display: 'block' } }, number(data?.incomplete ? null : sum(key)))))),
+        el('p', { className: 'cm-note' }, text('从首次成功查询开始记录；充值或赠送不计为减少，积分过期可能计入减少。不是官方扣费账单，积分不折算成人民币。', 'Recorded from the first successful query. Grants are not decreases; expiry may be. This is not an official charge statement and credits are not converted to currency.')),
+        el('p', { className: 'cm-note' }, text('全部 WorkBuddy 调用 API 等值：今日 ', 'API-equivalent value of all WorkBuddy calls: today ') + formatMoneyUsd(equiv(state.today), state.config) + text('；累计 ', '; total ') + formatMoneyUsd(equiv(state.total), state.config) + text('。调用记录没有账号标识，此项不随账号筛选。', '. Call records have no account identifiers; this value is not filtered by account.')))
+    }
+    function TraeAccounts({ live, config, setPlan, state }) {
+      const text = (zh, en) => resolveLocale(state.config) === 'en' ? en : zh
+      const data = live.trae
+      const editions = Array.isArray(data?.editions) ? data.editions : []
+      const scope = config.editionScope ?? 'auto'
+      const numText = value => typeof value === 'number' && Number.isFinite(value)
+        ? (Math.round(value * 100) / 100).toLocaleString(undefined, { maximumFractionDigits: 2 })
+        : '—'
+      const equiv = bucket => Object.entries(bucket?.byProviderModel ?? {}).reduce((sum, [key, row]) => /^(trae|trae-cn|trae-global|trae-enterprise|dsh-connect-trae):/.test(key) ? sum + (row.cost ?? 0) : sum, 0)
+      const panelLabel = panel => panel === 'cn' ? text('国内版 (CN)', 'CN') : panel === 'enterprise' ? text('企业版 (Enterprise)', 'Enterprise') : text('国际版 (AI)', 'International (AI)')
+      const checkinLabel = checkin => {
+        if (!checkin) return '—'
+        if (checkin.checkedIn) return text('今日已签到', 'Checked in today')
+        if (checkin.didCheckedIn) return text('本设备已签到（其他账号已用）', 'Device already checked in (other account)')
+        return checkin.enabled ? text('今日未签到', 'Not checked in') : text('未开启', 'Disabled')
+      }
+      const expiryNotice = credits => {
+        const exp = credits?.expiry
+        if (exp) {
+          for (const [key, zh, en] of [['within24h', '24 小时内到期', 'expiring within 24h'], ['within3d', '3 天内到期', 'expiring within 3 days'], ['within7d', '7 天内到期', 'expiring within 7 days'], ['expired', '已过期包余额', 'expired pack credits']]) {
+            if ((exp[key]?.total ?? 0) > 0) {
+              const date = exp[key].earliestExpiresAtMs ? ' · ' + new Date(exp[key].earliestExpiresAtMs).toLocaleDateString() : ''
+              return text(`${numText(exp[key].total)} 积分${zh}${date}`, `${numText(exp[key].total)} credits ${en}${date}`)
+            }
+          }
+        }
+        return credits?.nearestExpiryMs ? text('最近包到期：', 'Nearest pack expiry: ') + new Date(credits.nearestExpiryMs).toLocaleDateString() : ''
+      }
+      return el('section', { className: 'cm-trae-accounts', style: { minWidth: 0 } },
+        el('div', { className: 'cm-field' }, el('label', null, text('查询版本', 'Trae edition')),
+          el('select', { className: 'cm-input', 'aria-label': text('查询版本', 'Trae edition'), value: scope, onChange: e => setPlan('editionScope', e.target.value) },
+            ...[['auto', text('全部已登录版本（自动）', 'All signed-in editions (Auto)')], ['cn', text('国内版 (CN)', 'CN')], ['enterprise', text('企业版 (Enterprise)', 'Enterprise')], ['ai', text('国际版 (AI)', 'International (AI)')]].map(([value, label]) => el('option', { value, key: value }, label)))),
+        data?.incomplete ? el('p', { className: 'cm-note', role: 'status' }, text('部分版本查询失败，当前结果不完整。', 'Some Trae editions failed to query.')) : null,
+        data?.unsupportedRegion ? el('p', { className: 'cm-note', role: 'status' }, text(`检测到 ${String(data.unsupportedRegion.region).toUpperCase()} 区域账号（${data.unsupportedRegion.count} 个），dsh-connect-trae 暂不支持该区域。`, `Detected ${data.unsupportedRegion.count} ${String(data.unsupportedRegion.region).toUpperCase()} account(s); not supported yet by dsh-connect-trae.`)) : null,
+        editions.length ? editions.map(ed => el('div', { key: ed.panel, style: { marginTop: 8, padding: 8, border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 8 } },
+          el('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6 } },
+            el('strong', null, panelLabel(ed.panel)),
+            el('small', { style: { opacity: .7 } }, ed.accountName || text(`${ed.accountCount} 个账号`, `${ed.accountCount} account(s)`))),
+          ed.panel === 'cn' && ed.credits ? el(Fragment, null,
+            el('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2,minmax(0,1fr))', gap: 6 } },
+              ...[
+                [text('通用可用积分', 'General credits'), numText(ed.credits.generalAvailable)],
+                [text('Work 积分', 'Work credits'), numText(ed.credits.workAvailable)],
+                [text('已消耗 / 总额', 'Consumed / Total'), numText(ed.credits.consumed) + ' / ' + numText(ed.credits.total)],
+                [text('今日签到', 'Daily check-in'), checkinLabel(ed.checkin)],
+              ].map(([label, val]) => el('div', { key: label, style: { padding: 6, borderRadius: 6, background: 'var(--dsw-alias-bg-layer-1)' } }, el('small', null, label), el('strong', { style: { display: 'block' } }, val)))),
+            expiryNotice(ed.credits) ? el('p', { className: 'cm-note', style: { marginTop: 6 } }, expiryNotice(ed.credits)) : null) : null,
+          ed.panel === 'cn' && ed.creditsFailed ? el('p', { className: 'cm-note' }, text('国内版积分查询失败，请在 dsh-connect-trae 插件卡片查看。', 'CN credits failed; check dsh-connect-trae plugin card.')) : null,
+          ed.panel === 'cn' && ed.accounts?.length ? el('div', { style: { marginTop: 6, maxHeight: 180, overflow: 'auto', borderTop: '1px solid var(--dsw-alias-border-l1)', paddingTop: 4 } },
+            ...ed.accounts.map((row, idx) => el('div', { key: row.id, style: { display: 'flex', justifyContent: 'space-between', gap: 8, padding: '4px 0', fontSize: 12 } },
+              el('span', null, (row.name || text('账号 ', 'Account ') + (idx + 1)) + (row.selected ? text('（当前）', ' (current)') : '')),
+              el('strong', { className: 'cm-num' }, numText(row.generalAvailable))))) : null,
+          ed.panel === 'enterprise' ? el('p', { className: 'cm-note' }, text('Trae 企业版无上游余额查询接口，请前往 console.enterprise.trae.cn 查看租户额度（不以个人 CN 积分替代）。', 'Trae Enterprise has no balance API; view tenant balance in console.enterprise.trae.cn (personal CN credits are never substituted).')) : null,
+          ed.panel === 'ai' && ed.payStatus ? el('p', { className: 'cm-note' },
+            text('套餐：', 'Plan: ') + (ed.payStatus.payIdentityStr || (ed.payStatus.paid ? text('已订阅', 'Paid') : 'Free'))
+            + (ed.payStatus.inTrial ? text('（试用中', ' (Trial') + (ed.payStatus.trialEndTimeMs ? text('，至 ', ', until ') + new Date(ed.payStatus.trialEndTimeMs).toLocaleDateString() : '') + ')' : '')
+            + (ed.payStatus.isDollarUsageBilling ? text(' · 按美元计费', ' · Dollar usage billing') : '')) : null,
+          ed.panel === 'ai' && ed.payStatusFailed ? el('p', { className: 'cm-note' }, text('国际版订阅状态查询失败，请在 dsh-connect-trae 插件卡片查看。', 'International plan status query failed; check dsh-connect-trae card.')) : null))
+          : el('p', { className: 'cm-note' }, text('启用并刷新后自动读取 dsh-connect-trae 中已登录的国内版、企业版和国际版状态。', 'Enable and refresh to read signed-in CN, Enterprise and International editions from dsh-connect-trae.')),
+        el('p', { className: 'cm-note', style: { marginTop: 8 } }, text('全部 Trae 调用 API 等值：今日 ', 'API-equivalent value of all Trae calls: today ') + formatMoneyUsd(equiv(state.today), state.config) + text('；累计 ', '; total ') + formatMoneyUsd(equiv(state.total), state.config) + text('。', '.')))
+    }
+    function LocalPlanAccounts({ config, setPlan, state }) {
+      const rows = config.localAccounts ?? []
+      const en = resolveLocale(state.config) === 'en'
+      const [name, setName] = useState(''), [provider, setProvider] = useState(''), [limit, setLimit] = useState(''), [start, setStart] = useState('')
+      const patch = (id, fields) => setPlan('localAccounts', rows.map(row => row.id === id ? { ...row, ...fields } : row))
+      return el('fieldset', { className: 'cm-field' }, el('legend', null, en ? 'Additional local plan accounts' : '其他账号的本地额度'),
+        el('p', { className: 'cm-note' }, en ? 'Bind each account to the provider ID used in DSH. Its usage is counted separately from the primary local estimate.' : '每个账号绑定在 DSH 中实际使用的渠道 ID。该渠道的用量单独估算，并从原账号的本地估算中移出。'),
+        ...rows.map(row => el('div', { key: row.id, className: 'cm-buttons' }, el('label', null,
+          el('input', { type: 'checkbox', checked: row.enabled, onChange: e => patch(row.id, { enabled: e.target.checked }) }), ' ', row.label + ' · ' + row.provider),
+          el('button', { type: 'button', className: 'cm-btn small', onClick: () => setPlan('localAccounts', rows.filter(item => item.id !== row.id)) }, en ? 'Remove' : '移除'))),
+        ...[[en ? 'Account name' : '账号名称', name, setName, 'text'], [en ? 'DSH provider ID' : 'DSH 渠道 ID', provider, setProvider, 'text'],
+          [en ? 'Plan credits' : '套餐总 Credits', limit, setLimit, 'number'], [en ? 'Cycle start (optional)' : '周期开始日期（可选）', start, setStart, 'date']].map(([label, value, set, type]) =>
+            el('label', { key: label }, label, el('input', { className: 'cm-input', type, maxLength: 128, value, onChange: e => set(e.target.value) }))),
+        el('button', { className: 'cm-btn small', type: 'button', disabled: !name.trim() || !provider.trim() || provider.includes(':') || !(Number(limit) > 0) || rows.length >= 10 || rows.some(row => row.provider === provider.trim()),
+          onClick: () => {
+            setPlan('localAccounts', [...rows, { id: crypto.randomUUID(), enabled: true, label: name.trim(), provider: provider.trim(), planCredits: Number(limit), planStart: start }])
+            setName(''); setProvider(''); setLimit(''); setStart('')
+          } }, en ? 'Add plan account' : '添加套餐账号'))
+    }
+
+    function AccountQuotaRow({ row, planId, api, t, config }) {
+      const [busy, msg, refresh] = useQuotaRefresh(t, () => api.refreshCodingPlan(planId + '@' + row.accountId))
+      return el('div', { className: 'cm-go-list', 'data-plan-account': row.accountId },
+        el('strong', null, row.accountLabel), ' ',
+        el('button', { type: 'button', className: 'cm-btn small', disabled: busy, onClick: refresh }, t('refreshCodingPlan')),
+        row.status === 'ok' ? codingPlanWindowEntries(row.windows, planId, config).map(([name, win]) =>
+          quotaWindowRow(t, codingPlanWindowLabel(name, t), win, barDirectionOf(config, planId === 'go' ? 'go' : 'plan'), false, name))
+          : el('p', { className: 'cm-note' }, row.message || t('codingPlanNotQueried')),
+        msg?.text && el('p', { className: 'cm-note' }, msg.text))
+    }
+
+    function PlanQuotaCard(props) {
+      const { state, api, t, draft, setDraft, planId, labelKey } = props
+      const config = state.config
+      const plansState = state.codingPlans ?? {}
+      const cfgEntry = draft?.codingPlans?.[planId] ?? config.codingPlans?.[planId] ?? {}
+      const live = plansState[planId] ?? { status: 'off', message: '', fetchedAt: 0, windows: {} }
+      const enabled = cfgEntry.enabled === true
+      const [open, setOpen] = useState(props.targeted === true)
+      const loginRequired = planId === 'qwen' && config.codingPlans?.qwen?.quotaSource === 'bailian'
+        && cfgEntry.quotaSource === 'bailian' && live.quotaSource === 'bailian' && live.loginRequired === true
+      const [busy, msg, doRefresh] = useQuotaRefresh(t, () => loginRequired ? api.loginCodingPlan(planId) : api.refreshCodingPlan(planId))
+      // OpenDesign 一键获取:独立的 busy/文案,避免与卡片头的「刷新」状态互相覆盖。
+      const [loginBusy, loginMsg, doLogin] = useQuotaRefresh(t, () => api.loginOpenDesign())
+      const setPlan = (field, value) => {
+        if (draft === null) return
+        const base = draft.codingPlans ?? config.codingPlans ?? {}
+        const entry = { ...(base[planId] ?? {}), [field]: value }
+        if (field === 'display') entry.sidebarAfterSuccess = false
+        if (field === 'enabled' && value && entry.sidebarAfterSuccess === undefined && (entry.display ?? 'settings') === 'settings') {
+          entry.display = 'both'
+          entry.sidebarAfterSuccess = true
+        }
+        setDraft({ ...draft, codingPlans: { ...base, [planId]: entry } })
+      }
+      // 千问抵扣率编辑(#103):三项未填齐时保留本地草稿,完整后才自动保存。
+      // 空行属于编辑状态,不能放进自动保存的 rates:服务端会清除空费率。
+      const qwenPlans = [[20000, 'Lite'], [45000, 'Essential'], [80000, 'Standard'], [200000, 'Pro']]
+      const qwenEnglish = resolveLocale(config) === 'en'
+      const [qwenNewRateModel, setQwenNewRateModel] = useState('')
+      const [qwenRateDrafts, setQwenRateDrafts] = useState({})
+      const ratesDraftOf = entry => (entry?.rates !== null && typeof entry?.rates === 'object' && !Array.isArray(entry.rates) ? entry.rates : {})
+      const rateFields = ['input', 'cachedInput', 'output']
+      const qwenRateEntry = model => qwenRateDrafts[model] ?? ratesDraftOf(cfgEntry)[model] ?? {}
+      const rateReady = entry => rateFields.every(field => Number.isFinite(Number(entry[field])) && Number(entry[field]) > 0)
+      const setPlanRates = (model, field, raw) => {
+        if (draft === null) return
+        const entry = { ...qwenRateEntry(model), [field]: String(raw) }
+        setQwenRateDrafts(rows => ({ ...rows, [model]: entry }))
+        const empty = rateFields.every(key => String(entry[key] ?? '').trim() === '')
+        if (!empty && !rateReady(entry)) return
+        const base = draft.codingPlans ?? config.codingPlans ?? {}
+        const current = { ...((base.qwen ?? {}).rates ?? {}) }
+        if (empty) delete current[model]
+        else current[model] = Object.fromEntries(rateFields.map(key => [key, Number(entry[key])]))
+        setDraft({ ...draft, codingPlans: { ...base, qwen: { ...(base.qwen ?? {}), rates: current } } })
+      }
+      const setPlanRatesAdd = model => {
+        if (draft === null) return
+        setQwenRateDrafts(rows => ({ ...rows, [model]: rows[model] ?? ratesDraftOf(cfgEntry)[model] ?? {} }))
+      }
+      const setPlanRatesRemove = model => {
+        if (draft === null) return
+        setQwenRateDrafts(rows => { const next = { ...rows }; delete next[model]; return next })
+        const base = draft.codingPlans ?? config.codingPlans ?? {}
+        const current = { ...((base.qwen ?? {}).rates ?? {}) }
+        delete current[model]
+        setDraft({ ...draft, codingPlans: { ...base, qwen: { ...(base.qwen ?? {}), rates: current } } })
+      }
+      const windows = live.windows !== null && typeof live.windows === 'object' ? live.windows : {}
+      // 月费回本(issue #662):倍数由服务端按窗口估算得出(planStats.feePayback),
+      // 没有估算数据时只显示月费;金额沿用余额格式化函数,三项同一币种。
+      const feeEntry = config.codingPlans?.[planId]
+      const payback = state.planStats?.providers?.[planId]?.feePayback
+      const feeNode = feeEntry?.monthlyFee > 0 ? el('p', { className: 'cm-note', 'data-cm-plan-fee': planId }, (() => {
+        const en = resolveLocale(config) === 'en'
+        const money = (value, currency) => formatBalanceMoney(value, config, currency)
+        const times = value => value > 0 && value < 0.005 ? '<0.01' : String(Number(value.toFixed(2)))
+        // 非 monthly 窗口(5 小时/本周)的金额与月费不是同一周期,文案点明所用窗口。
+        const scope = payback && payback.window !== 'monthly' ? planWindowLabelOf(payback.window, en ? 'en' : 'zh') + (en ? ' ' : '') : ''
+        const used = !payback ? null : en
+          ? `${scope}used ≈ ${money(payback.usedCost, payback.currency)} (${times(payback.usedMultiplier)}×)`
+          : `${scope}已用等值 ${money(payback.usedCost, payback.currency)}（已回本 ${times(payback.usedMultiplier)} 倍）`
+        const full = !payback ? null : en
+          ? `${scope}full quota ≈ ${money(payback.fullCost, payback.currency)} (${times(payback.fullMultiplier)}×)`
+          : `${scope}满额约 ${money(payback.fullCost, payback.currency)}（${times(payback.fullMultiplier)} 倍）`
+        return [(en ? 'Monthly fee ' : '月费 ') + money(payback?.fee ?? feeEntry.monthlyFee, payback?.currency ?? feeEntry.feeCurrency), used, full].filter(Boolean).join(' · ')
+      })()) : null
+      const statusNode = enabled === false
+        ? el('p', { className: 'cm-note' }, (resolveLocale(state.config) === 'en' ? 'Disabled. Enable it to query this vendor\'s coding plan quota on the refresh interval and show it here.' : '未启用。开启后将按刷新间隔查询该厂商的 coding plan 额度并显示在这里。'))
+        : live.status === 'ok'
+          ? el('div', { className: 'cm-go-list' },
+            live.message ? el('p', { className: 'cm-note' }, live.message) : null,
+            Object.keys(windows).length > 0
+              ? (planId === 'minimax' && (miniMaxWindowsOf(windows).five != null || miniMaxWindowsOf(windows).seven != null)
+                ? el(MiniMaxPlanCard, {
+                  five: miniMaxWindowsOf(windows).five,
+                  seven: miniMaxWindowsOf(windows).seven,
+                  fetchedAt: live.fetchedAt,
+                  t,
+                  wide: true,
+                  direction: barDirectionOf(config, 'plan'),
+                })
+                : codingPlanWindowEntries(windows, planId, config).map(([name, win]) => quotaWindowRow(t, codingPlanWindowLabel(name, t), win, barDirectionOf(config, 'plan'), false, name)))
+              : el('div', { className: 'cm-bal-line' }, t('codingPlanNotQueried')),
+            el('div', { className: 'cm-go-time' }, t('goQuotaFetchedAt', {
+              time: live.fetchedAt > 0 ? new Date(live.fetchedAt).toLocaleTimeString() : '—',
+            })))
+          : live.status === 'error'
+            ? el('div', { className: 'cm-bal-line err' }, live.message || t('unknownError'))
+            : live.status === 'loading' ? el('div', { className: 'cm-bal-line' }, t('refreshing'))
+            : live.status === 'off' && live.message
+              ? el('p', { className: 'cm-note' }, live.message)
+              : el('div', { className: 'cm-bal-line' }, t('codingPlanNotQueried'))
+      const configNode = el(Fragment, null,
+        ['qwen', 'scnet'].includes(planId) ? el(LocalPlanAccounts, { config: cfgEntry, setPlan, state }) : null,
+        ['workbuddy', 'trae'].includes(planId) ? el('label', { className: 'cm-field' }, el('input', { type: 'checkbox', checked: cfgEntry.showAccountQuotas === true,
+          onChange: e => setPlan('showAccountQuotas', e.target.checked) }), resolveLocale(config) === 'en' ? 'Show each account reported by the connector' : '分别显示连接插件提供的各账号额度') : null,
+        planId === 'ollama-cloud' && el('p', { className: 'cm-note' },
+          resolveLocale(state.config) === 'en' ? 'Enter an Ollama Cloud API key below or set OLLAMA_API_KEY in the host. ' : '在下方填写 Ollama Cloud API Key，也可在宿主设置 OLLAMA_API_KEY 环境变量。',
+          el('a', { href: 'https://ollama.com/settings/keys', target: '_blank', rel: 'noopener noreferrer' }, resolveLocale(state.config) === 'en' ? 'Manage Ollama keys' : '管理 Ollama 密钥')),
+        subscriptionCatalog[planId] ? el('p', { className: 'cm-note', 'data-cm-plan-catalog': planId },
+          subscriptionCatalog[planId][resolveLocale(state.config) === 'en' ? 'en' : 'zh'], ' ',
+          el('a', { href: subscriptionCatalog[planId].sourceUrl, target: '_blank', rel: 'noopener noreferrer', style: { whiteSpace: 'nowrap' } }, resolveLocale(state.config) === 'en' ? 'Plan details' : '套餐详情')) : null,
+        planId === 'opendesign' ? el('div', { className: 'cm-field' },
+          el('label', null, t('opendesignWorkspace')),
+          el('input', { className: 'cm-input', 'aria-label': t('opendesignWorkspace'), value: cfgEntry.workspaceId ?? '', onChange: e => setPlan('workspaceId', e.target.value) }),
+          el('p', { className: 'cm-note' }, t('opendesignNote'))) : null,
+        // OpenDesign 一键获取(设备码授权):不依赖桌面端、不需要 F12 复制 Cookie。
+        // 授权页与验证码只写入宿主日志,这里只负责触发与展示结果。
+        planId === 'opendesign' ? el('div', { className: 'cm-field' },
+          el('button', { type: 'button', className: 'cm-btn small', 'data-cm-action': 'opendesign-login', disabled: loginBusy, onClick: doLogin },
+            loginBusy ? t('loggingIn') : t('opendesignLogin')),
+          loginMsg ? el('p', { className: 'cm-note' }, loginMsg.text) : null) : null,
+        planId === 'factory' ? el(Fragment, null,
+          el('div', { className: 'cm-field' },
+            el('label', null, t('factoryPool')),
+            el('select', { className: 'cm-input', 'aria-label': t('factoryPool'), value: cfgEntry.factoryPool ?? 'standard', onChange: e => setPlan('factoryPool', e.target.value) },
+              el('option', { value: 'standard' }, 'Standard'),
+              el('option', { value: 'core' }, 'Droid Core'),
+              el('option', { value: 'both' }, t('factoryPoolBoth')))),
+          el('div', { className: 'cm-field' },
+            el('label', null, t('factoryOrg')),
+            el('input', { className: 'cm-input', 'aria-label': t('factoryOrg'), value: cfgEntry.orgId ?? '', onChange: e => setPlan('orgId', e.target.value) }))) : null,
+        planId === 'minimax' ? el('div', { className: 'cm-field' },
+          el('label', null, t('minimaxOrigin')),
+          el('input', { className: 'cm-input', type: 'url', value: cfgEntry.baseUrl ?? '', placeholder: 'https://api.minimaxi.com',
+            'aria-label': t('minimaxOrigin'), onChange: e => setPlan('baseUrl', e.target.value) }),
+          el('p', { className: 'cm-note' }, t('minimaxOriginNote'))) : null,
+        planId === 'qwen' ? el('div', { className: 'cm-field' },
+          el('label', null, t('qwenSource')),
+          el('select', { className: 'cm-input', value: cfgEntry.quotaSource ?? 'local', onChange: e => setPlan('quotaSource', e.target.value) },
+            el('option', { value: 'local' }, t('qwenSourceLocal')),
+            el('option', { value: 'cli' }, t('qwenSourceCli')),
+            el('option', { value: 'bailian' }, t('qwenSourceBailian')),
+            el('option', { value: 'aliyun-ak' }, resolveLocale(config) === 'en' ? 'Alibaba Cloud AccessKey' : '阿里云 AccessKey')),
+          cfgEntry.quotaSource === 'aliyun-ak'
+            ? el(Fragment, null,
+              el('p', { className: 'cm-note' }, resolveLocale(config) === 'en'
+                ? 'China personal plans only. This card shares RAM credentials with Alibaba Cloud balance. Changes affect both. The host signs a request to modelstudio.cn-beijing.aliyuncs.com and sends a temporary token to bailian-cs.console.aliyun.com. Security Token is only needed for STS.'
+                : '适用于中国站个人版。这里与阿里云余额共用 RAM 密钥，修改会同时影响两处。宿主向 modelstudio.cn-beijing.aliyuncs.com 发送签名请求，再用临时令牌向 bailian-cs.console.aliyun.com 查询额度。仅 STS 凭据需要填写 Security Token。'),
+              ...['ACCESS_KEY_ID', 'ACCESS_KEY_SECRET', 'SECURITY_TOKEN'].map((part, index) => {
+                const name = 'ALIBABA_CLOUD_' + part
+                const label = ['AccessKey ID', 'AccessKey Secret', 'Security Token'][index]
+                const status = state.customVarStatus?.[name]
+                return el('div', { key: name, className: 'cm-cred-row' },
+                  el('div', { className: 'cm-cred-head' }, el('span', null, label), el('code', { className: 'cm-cred-var' }, name)),
+                  el(CredentialField, { target: 'customVar:' + name, configured: status?.configured === true,
+                    source: status?.source ?? '', t, api, hideHint: true, placeholder: label }))
+              }))
+            : el('p', { className: 'cm-note' }, t(cfgEntry.quotaSource === 'bailian' ? 'qwenBailianNote' : 'qwenCliNote'))) : null,
+        el('div', { className: 'cm-field' },
+          el('label', null, t('codingPlanDisplayLabel')),
+          el('select', {
+            className: 'cm-input',
+            'aria-label': t('codingPlanDisplayLabel'),
+            value: quotaPlacementValue(cfgEntry, (draft ?? config).quotaStrip, 'plans'),
+            onChange: event => {
+              if (draft === null) return
+              const base = draft.codingPlans ?? config.codingPlans ?? {}
+              setDraft({ ...draft, codingPlans: { ...base, [planId]: { ...cfgEntry, sidebarAfterSuccess: false, ...quotaPlacementPatch(event.target.value) } } })
+            },
+          },
+            ...quotaPlacementOptions(t)),
+          el('span', { className: 'cm-hint' }, (resolveLocale(state.config) === 'en' ? 'Choose the sidebar, settings, the area above the input box, or a combination. Individual placement overrides strip defaults.' : '可单独选择侧栏、设置页或输入框上方，也可同时显示。单家位置优先于横条默认设置。'))),
+        // 月费与币种(issue #662):选填,清空即删除;填写后卡片显示已用/满额回本倍数。
+        // SCNet / Factory 没有百分比额度估算,不提供月费输入。
+        planId !== 'scnet' && planId !== 'factory' ? el(Fragment, null,
+          el('div', { className: 'cm-field' },
+            el('label', null, resolveLocale(config) === 'en' ? 'Monthly fee' : '月费'),
+            el('div', { className: 'cm-buttons' },
+              numInput({ value: typeof cfgEntry.monthlyFee === 'number' ? cfgEntry.monthlyFee : '', emptyMode: 'clear', placeholder: '199',
+                label: resolveLocale(config) === 'en' ? 'Monthly fee' : '月费' }, v => setPlan('monthlyFee', v)),
+              el('select', { className: 'cm-input', 'aria-label': resolveLocale(config) === 'en' ? 'Fee currency' : '月费币种', value: cfgEntry.feeCurrency ?? 'CNY', onChange: event => setPlan('feeCurrency', event.target.value) },
+                el('option', { value: 'CNY' }, 'CNY'),
+                el('option', { value: 'USD' }, 'USD'))),
+            el('span', { className: 'cm-hint' }, resolveLocale(config) === 'en' ? 'Optional. The plan card shows how many monthly fees the used and the full quota are worth.' : '选填。填写后套餐卡显示已用额度与满额各相当于几个月费。'))) : null,
+        // 刷新间隔(issue #33):进程内缓存过期分钟数,1-1440,保存后生效;
+        // 本地估算无缓存间隔；千问 CLI 使用可配置的查询间隔。
+        planId !== 'scnet' && (planId !== 'qwen' || (cfgEntry.quotaSource ?? 'local') !== 'local') ? el('div', { className: 'cm-field' },
+          el('label', null, t('codingPlanRefreshIntervalLabel')),
+          numInput({ value: typeof cfgEntry.refreshMinutes === 'number' && Number.isFinite(cfgEntry.refreshMinutes) && cfgEntry.refreshMinutes > 0 ? cfgEntry.refreshMinutes : 15 }, v => {
+            setPlan('refreshMinutes', Math.min(1440, Math.max(1, Math.floor(v))))
+          })) : null,
+        planId === 'scnet' || (planId === 'qwen' && (cfgEntry.quotaSource ?? 'local') === 'local')
+          ? el(Fragment, null,
+            el('div', { className: 'cm-field' },
+              el('label', null, t(planId === 'qwen' ? 'qwenPlanCreditsLabel' : 'scnetPlanCreditsLabel')),
+              planId === 'qwen' ? el('select', {
+                className: 'cm-input', 'aria-label': qwenEnglish ? 'Qwen personal plan' : '千问个人版套餐',
+                value: qwenPlans.some(([credits]) => credits === cfgEntry.planCredits) ? cfgEntry.planCredits : '',
+                onChange: event => setPlan('planCredits', Number(event.target.value)),
+              }, el('option', { value: '' }, qwenEnglish ? 'Choose a plan or enter a custom quota' : '选择套餐或填写实际额度'),
+              ...qwenPlans.map(([credits, name]) => el('option', { key: credits, value: credits }, name + ' · ' + credits.toLocaleString('en-US')))) : null,
+              el('input', {
+                className: 'cm-input', type: 'number', min: '1', step: '1',
+                value: typeof cfgEntry.planCredits === 'number' && Number.isFinite(cfgEntry.planCredits) && cfgEntry.planCredits > 0 ? cfgEntry.planCredits : (planId === 'qwen' ? '' : 240000),
+                onChange: event => {
+                  const n = Number(event.target.value)
+                  if (Number.isFinite(n) && n > 0) setPlan('planCredits', Math.floor(n))
+                },
+              })),
+            el('div', { className: 'cm-field' },
+              el('label', null, t(planId === 'qwen' ? 'qwenPlanStartLabel' : 'scnetPlanStartLabel')),
+              el('input', {
+                className: 'cm-input', type: 'date',
+                value: typeof cfgEntry.planStart === 'string' ? cfgEntry.planStart : '',
+                onChange: event => setPlan('planStart', event.target.value),
+              })),
+            planId === 'qwen' && (!cfgEntry.planStart || !cfgEntry.planCredits) ? el('p', { className: 'cm-note' },
+              qwenEnglish ? 'Enter the quota and subscription date from My subscriptions. Without a date, only calendar-month usage is shown. For account-wide usage, choose an official source.'
+                : '请按「我的订阅」填写本期额度和订阅起始日。未填日期时仅显示本月用量。要核对账号全部用量，可切换官方来源。') : null,
+            // 千问抵扣率覆盖(issue #78):模型名 + 输入/缓存读/输出三费率(每百万
+            // token 抵扣的 Credits);留空用内置表,改指模型按新表折算。
+            planId === 'qwen' ? el(Fragment, null,
+              el('div', { className: 'cm-field' },
+                el('label', null, t('qwenRatesLabel'))),
+              [...new Set([...Object.keys(ratesDraftOf(cfgEntry)), ...Object.keys(qwenRateDrafts)])].sort().map(model => el('div', { key: model, className: 'cm-match-row' },
+                el('span', { style: { minWidth: '120px' } }, model),
+                rateFields.map(field => el('input', {
+                  key: field, className: 'cm-input narrow', type: 'number', min: '0', step: '0.1',
+                  value: qwenRateEntry(model)[field] ?? '',
+                  placeholder: t('qwenRate_' + field), 'aria-label': model + ' · ' + t('qwenRate_' + field),
+                  onChange: event => {
+                    const raw = event.target.value
+                    setPlanRates(model, field, raw)
+                  },
+                })),
+                el('button', { className: 'cm-btn small', onClick: () => setPlanRatesRemove(model) }, t('overrideRemove')),
+                model in qwenRateDrafts && !rateReady(qwenRateEntry(model)) ? el('span', { className: 'cm-note' }, t('qwenRateDraftNote')) : null)),
+              el('div', { className: 'cm-buttons' },
+                el('input', {
+                  className: 'cm-input narrow', type: 'text', placeholder: t('qwenRatesModelPlaceholder'),
+                  value: qwenNewRateModel,
+                  onChange: event => setQwenNewRateModel(event.target.value),
+                }),
+                el('button', { className: 'cm-btn small', onClick: () => {
+                  const name = qwenNewRateModel.trim()
+                  if (name.length === 0) return
+                  setPlanRatesAdd(name)
+                  setQwenNewRateModel('')
+                }, disabled: qwenNewRateModel.trim().length === 0 }, t('qwenRatesAdd'))))
+              : null,
+            el('p', { className: 'cm-note' }, t(planId === 'qwen' ? 'qwenLocalNote' : 'scnetLocalNote')))
+          // 火山 Agent Plan(issue #660):与 Coding Plan 同账号、共用同一组 AK/SK,这里没有独立凭据输入框。
+          : planId === 'qwen' ? null : planId === 'volcengine-agent'
+            ? el('p', { className: 'cm-note', 'data-cm-plan-shared-key': planId }, (resolveLocale(state.config) === 'en' ? 'Enter the shared keys on the Volcano Ark Coding Plan card. Agent Plan reads its own quota from open.volcengineapi.com (GetAFPUsage).' : '请在火山方舟 Coding Plan 卡上填写共用的密钥。Agent Plan 通过 open.volcengineapi.com 的 GetAFPUsage 接口单独查询额度。'))
+          : planId === 'volcengine'
+            ? el(Fragment, null,
+              el('div', { className: 'cm-field' },
+                el('label', null, t('volcengineAccessKeyIdLabel'))),
+              // 密钥改由 DSH 凭据库托管(v1.6.8):不再读/写 config 里的明文,
+              // 经 setCredential / clearCredential 单向操作凭据库,输入框永不回显。
+              el(AccountCredentialField, { state, draft, setDraft,
+                target: 'codingPlans.volcengine.ak',
+                configured: live.keyConfigured === true,
+                source: live.keySource,
+                t, api,
+                placeholder: t('volcengineAccessKeyPlaceholder'),
+              }),
+              el('div', { className: 'cm-field' },
+                el('label', null, t('volcengineSecretAccessKeyLabel'))),
+              el(AccountCredentialField, { state, draft, setDraft,
+                target: 'codingPlans.volcengine.sk',
+                configured: live.keyConfigured === true,
+                source: live.keySource,
+                t, api,
+                placeholder: t('volcengineSecretPlaceholder'),
+              }),
+              el('p', { className: 'cm-note' }, (resolveLocale(state.config) === 'en' ? 'Volcano Ark needs AK/SK, ArkReadOnlyAccess and BillingCenterReadOnlyAccess. Enter credentials or export VOLC_ACCESSKEY/VOLC_SECRETKEY. Only open.volcengineapi.com is contacted.' : '火山方舟需 AK/SK、ArkReadOnlyAccess 和 BillingCenterReadOnlyAccess；可填凭据或导出 VOLC_ACCESSKEY/VOLC_SECRETKEY。只连接 open.volcengineapi.com。')))
+            : planId === 'workbuddy' ? el(Fragment, null, el('p', { className: 'cm-note' }, t('wbH')), el(WorkBuddyAccounts, { live, config: cfgEntry, setPlan, state }))
+            : planId === 'trae' ? el(Fragment, null, el('p', { className: 'cm-note' }, t('traeH')), el(TraeAccounts, { live, config: cfgEntry, setPlan, state }))
+            : el(Fragment, null,
+              planId === 'commandcode' && el('p', { className: 'cm-note' }, resolveLocale(state.config) === 'en'
+                ? 'Enable this plan or save an account key to show the CommandCode tab in Cost settings.'
+                : '启用此计划或为任一账号保存密钥后，「设置 → 费用」会显示 CommandCode 标签。'),
+              el('div', { className: 'cm-field' },
+                el('label', null, planId === 'baidu-coding' ? 'Cookie (console.bce.baidu.com)' : planId === 'mimo' ? 'Cookie (platform.xiaomimimo.com)' : planId === 'factory' ? 'Factory Token' : planId === 'opendesign' ? 'OpenDesign Cookie / Control Key' : t(planId === 'zai' ? 'zaiPlanKeyLabel' : 'codingPlanKeyLabel'))),
+              el(AccountCredentialField, { state, draft, setDraft,
+                target: 'codingPlans.' + planId,
+                configured: live.keyConfigured === true,
+                source: live.keySource,
+                t, api,
+                placeholder: planId === 'ollama-cloud' ? 'OLLAMA_API_KEY' : planId === 'baidu-coding' ? 'BAIDU_QIANFAN_COOKIE' : planId === 'mimo' ? 'api-platform_serviceToken=…; userId=…' : planId === 'openkodo' ? 'OPENKODO_API_KEY' : planId === 'factory' ? 'FACTORY_API_KEY' : planId === 'opendesign' ? 'Cookie: name=value; … / vela_ctrl_…' : 'sk-…',
+              }),
+              planId === 'baidu-coding' ? el('p', { className: 'cm-note' }, resolveLocale(state.config) === 'en'
+                ? 'Sign in at console.bce.baidu.com, open Token Plan → browser Network → tokenPlanPersonal/resource, and copy the full Cookie request header. Supports Personal credits and Tokens; excludes add-on packs. API keys cannot query quotas.'
+                : '登录 console.bce.baidu.com，打开 Token Plan 页面，在浏览器网络面板找到 tokenPlanPersonal/resource，复制完整 Cookie 请求头。支持个人版积分制与 Token 制套餐，不含加油包；API Key 不用于额度查询。') : null))
+      return el(QuotaCard, {
+        onHide: props.onHide, display: cfgEntry.display, onSidebar: value => setPlan('display', value),
+        planId, targeted: props.targeted,
+        name: t(labelKey), enabled, saved: config.codingPlans?.[planId], busy, open, errorMsg: msg?.text === live.message ? null : msg,
+        statusNode: el(Fragment, null, feeNode, live.accountQuotas?.length ? el(Fragment, null, el('strong', null, live.accountLabel), statusNode,
+          ...live.accountQuotas.map(row => el(AccountQuotaRow, { key: row.accountId, row, planId, api, t, config }))) : statusNode), configNode,
+        onToggle: value => setPlan('enabled', value),
+        onRefresh: doRefresh,
+        onLogin: doRefresh,
+        loginRequired,
+        onToggleOpen: () => setOpen(v => !v),
+        t,
+      })
+    }
+
+
+    /** 窗口短标签(本地化;未知窗口名原样展示)。 */
+    function planWindowLabelOf(wk, locale) {
+      if (wk === 'fiveHour') return locale === 'en' ? '5-hour' : '5 小时'
+      if (wk === 'weekly') return locale === 'en' ? 'This week' : '本周'
+      if (wk === 'monthly') return locale === 'en' ? 'This month' : '本月'
+      if (wk === 'daily') return locale === 'en' ? 'Today' : '当日'
+      return wk
+    }
+    const PLAN_WINDOW_ORDER = ['fiveHour', 'weekly', 'monthly', 'daily']
+    /** 采样区间按时间桶聚合(daily/weekly/monthly);返回升序数组。 */
+    function aggregatePlanIntervals(intervalsByWindow, granularity) {
+      const buckets = new Map()
+      const bucketKeyOf = ts => {
+        const d = new Date(ts)
+        const pad = n => String(n).padStart(2, '0')
+        if (granularity === 'monthly') return d.getFullYear() + '-' + pad(d.getMonth() + 1)
+        if (granularity === 'weekly') {
+          const monday = new Date(d.getFullYear(), d.getMonth(), d.getDate() - ((d.getDay() + 6) % 7))
+          return monday.getFullYear() + '-' + pad(monday.getMonth() + 1) + '-' + pad(monday.getDate())
+        }
+        return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+      }
+      for (const list of Object.values(intervalsByWindow ?? {})) {
+        for (const it of list ?? []) {
+          if (it === null || typeof it !== 'object') continue
+          if (!(it.tokens > 0) && !(it.cost > 0)) continue
+          const key = bucketKeyOf(Number(it.t1) || Number(it.t0))
+          const cur = buckets.get(key) ?? { key, tokens: 0, cost: 0, pct: 0, intervals: 0 }
+          cur.tokens += Number(it.tokens) || 0
+          cur.cost += Number(it.cost) || 0
+          cur.pct += Number(it.pct) || 0
+          cur.intervals += 1
+          buckets.set(key, cur)
+        }
+      }
+      return [...buckets.values()]
+        .map(b => ({ ...b, per1Tokens: b.pct > 0 ? b.tokens / b.pct : null, fullTokens: b.pct > 0 ? b.tokens / b.pct * 100 : null }))
+        .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    }
+
+    function PlanStatsPanel(props) {
+      const { state, config, t } = props
+      const [open, setOpen] = useState(false)
+      const [granularity, setGranularity] = useState('daily')
+      const locale = resolveLocale(config)
+      const planStats = state?.planStats
+      const providers = planStats !== null && planStats !== undefined && typeof planStats.providers === 'object' ? planStats.providers : {}
+      const providerIds = Object.keys(providers).sort()
+      const fmtMoney = usd => formatMoneyUsd(Number(usd) || 0, config ?? state?.config)
+      const estTextOf = win => {
+        if (win.method === 'none' || win.per1Tokens === null) return '—'
+        return formatTokens(win.per1Tokens) + ' tok · ' + fmtMoney(win.per1Cost)
+      }
+      const fullTextOf = win => {
+        if (win.method === 'none' || win.fullTokens === null) return '—'
+        return formatTokens(win.fullTokens) + ' tok · ' + fmtMoney(win.fullCost)
+      }
+      const methodRawOf = win => {
+        if (win.method === 'sample') return t('planStatsMethodSample')
+        if (win.method === 'live') return t('planStatsMethodLive')
+        return t('planStatsMethodNone')
+      }
+      const methodTagOf = win => {
+        // 方法标注附估算基准时刻(采样差分 = 最近有效区间终点;live/无样本不标)。
+        let tag = methodRawOf(win)
+        if (win.method === 'sample' && Number(win.sampleAt) > 0) {
+          tag = t('planStatsMethodSampleAt', { method: tag, time: new Date(Number(win.sampleAt)).toLocaleString(locale === 'en' ? 'en-US' : 'zh-CN') })
+        }
+        // 低置信(差分跨度 Δp < 5 或 live 回退):百分比读数个位量化下波动大,附标注。
+        if ((win.method === 'sample' || win.method === 'live') && win.confidence === 'low') {
+          tag += ' · ' + t('planStatsConfidenceLow')
+        }
+        return tag
+      }
+      const windowRow = ([id, providerId, win]) => el('tr', { key: providerId + ':' + id },
+        el('td', null, planWindowLabelOf(id, locale)),
+        el('td', { className: 'num' }, Math.round(win.percent * 10) / 10 + '%'),
+        el('td', { className: 'num' }, formatTokens(win.localTokens) + ' tok · ' + fmtMoney(win.localCost)),
+        el('td', { className: 'num' }, estTextOf(win)),
+        el('td', { className: 'num' }, fullTextOf(win)),
+        el('td', { className: 'num cm-plan-reset' },
+          win.resetsAt.length > 0 ? t('planStatsResets', { time: new Date(win.resetsAt).toLocaleString(locale === 'en' ? 'en-US' : 'zh-CN') }) : '—'),
+        el('td', { className: 'cm-plan-method' }, methodTagOf(win)))
+      // 曲线数据:全部已启用厂商的采样区间按粒度聚合。
+      const curveBuckets = open
+        ? providerIds.flatMap(id => Object.entries(providers[id]?.intervals ?? {})).map(([winKey, list]) => ({ winKey, list }))
+        : []
+      const aggregated = aggregatePlanIntervals(Object.fromEntries(curveBuckets.map(x => [x.winKey, x.list])), granularity)
+      const maxFull = aggregated.reduce((m, b) => Math.max(m, b.fullTokens ?? 0), 0)
+      const granBtn = (key, label) => el('button', {
+        key: key,
+        className: 'cm-mstats-tab' + (granularity === key ? ' active' : ''),
+        onClick: () => setGranularity(key),
+      }, label)
+      return el('div', { className: 'cm-budget' },
+        el('div', { className: 'cm-budget-head' },
+          collapseHeader(open, () => setOpen(!open), t('planStatsTitle'))),
+        open ? el('div', { className: 'cm-collapse-body' },
+          providerIds.length === 0
+            ? el('p', { className: 'cm-empty' }, t('planStatsEmpty'))
+            : el(Fragment, null,
+              providerIds.map(providerId => {
+                const wins = providers[providerId]?.windows ?? {}
+                const ordered = [
+                  ...PLAN_WINDOW_ORDER.filter(k => wins[k] !== undefined).map(k => [k, providerId, wins[k]]),
+                  ...Object.keys(wins).filter(k => !PLAN_WINDOW_ORDER.includes(k)).map(k => [k, providerId, wins[k]]),
+                ]
+                return el('div', { key: providerId, className: 'cm-plan-provider' },
+                  el('div', { className: 'cm-plan-provider-name' }, planProviderLabelOf(providerId, t),
+                    el('span', { className: 'cm-plan-updated' },
+                      // 时间戳只取真实数据(优先厂商自身,回落全局),取不到就不显示,
+                      // 绝不能用 Date.now() 伪造「刚刚更新」。
+                      (() => {
+                        const ts = Number(providers[providerId]?.generatedAt) || Number(planStats?.generatedAt) || 0
+                        return ts > 0 ? new Date(ts).toLocaleTimeString(locale === 'en' ? 'en-US' : 'zh-CN') : ''
+                      })())),
+                  el('div', { className: 'cm-plan-scroll', tabIndex: 0, role: 'region', 'aria-label': t('planStatsTitle') },
+                    el('table', { className: 'cm-table' },
+                      el('thead', null, el('tr', null,
+                        el('th', null, t('planStatsWindow')),
+                        el('th', { className: 'num' }, t('planStatsPercent')),
+                        el('th', null, t('planStatsLocal')),
+                        el('th', null, t('planStatsPer1')),
+                        el('th', null, t('planStatsFull')),
+                        el('th', null, ''),
+                        el('th', null, ''))),
+                      el('tbody', null, ordered.map(windowRow)))))
+              }),
+              // 曲线:日/周/月三档粒度切换;条形为满窗估计 token,悬停见每 1% 值与区间明细。
+              el('div', { className: 'cm-mstats-h', style: { marginTop: '10px' } }, t('planStatsCurveTitle')),
+              el('div', { className: 'cm-mstats-tabs' },
+                granBtn('daily', t('planStatsDaily')),
+                granBtn('weekly', t('planStatsWeekly')),
+                granBtn('monthly', t('planStatsMonthly'))),
+              aggregated.length === 0
+                ? el('p', { className: 'cm-note' }, t('planStatsCurveEmpty'))
+                : el(Fragment, null,
+                  [...aggregated].reverse().map(b => el('div', { className: 'cm-mstats-row', key: b.key },
+                    el('span', { className: 'cm-mstats-name' }, b.key),
+                    el('div', { className: 'cm-mstats-barbg' },
+                      el('div', { className: 'cm-mstats-bar value', style: { width: (maxFull > 0 ? (b.fullTokens ?? 0) / maxFull * 100 : 0).toFixed(1) + '%' } })),
+                    el(Tooltip, {
+                      label: t('planStatsBarTip', {
+                        date: b.key,
+                        full: b.fullTokens === null ? '—' : formatTokens(b.fullTokens),
+                        per1: b.per1Tokens === null ? '—' : formatTokens(b.per1Tokens),
+                        tokens: formatTokens(b.tokens),
+                        cost: fmtMoney(b.cost),
+                        intervals: b.intervals,
+                      }),
+                      side: 'top', delayMs: 200,
+                    },
+                    el('span', { className: 'cm-mstats-val' }, b.fullTokens === null ? '—' : formatTokens(b.fullTokens)))))),
+              el('p', { className: 'cm-note' }, t('planStatsNote'))))
+          : null)
+    }
+
+    function QuotaSettingsCard(props) {
+      if (props.mode === 'plan-stats') return el(PlanStatsPanel, props)
+      if (props.mode === 'quotas') return el(QuotasSection, props)
+      if (props.mode === 'add-fireworks') return el('button', { type: 'button', className: 'cm-btn small', disabled: props.disabled,
+        onClick: () => props.onAdd({ adapter: 'fireworks', enabled: false, label: 'Fireworks.ai', labelEn: 'Fireworks.ai', unit: 'USD', display: 'both', refreshMinutes: 15,
+            dashboardUrl: 'https://app.fireworks.ai/account/billing', channels: ['fireworks'], allowedHosts: ['api.fireworks.ai'],
+            request: { url: '', method: 'GET', headers: { Authorization: 'Bearer {{FIREWORKS_API_KEY}}' } }, extract: { remaining: 'balance' } }) }, '+ Fireworks.ai')
+      if (props.mode === 'recovery') return el(QuotaSourceRecovery, props)
+      if (props.mode === 'gateway') return el(GatewayQuotaCard, props)
+      if (props.mode === 'credential') return el(AccountCredentialField, props)
+      if (props.mode === 'custom-balance') return el(CustomBalanceEntryPanel, props)
+      return el(PlanQuotaCard, props)
+    }
+    return QuotaSettingsCard
+  } }
+} })
